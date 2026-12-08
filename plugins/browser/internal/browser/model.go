@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"strings"
 
-	"goagent/llm"
-	"goagent/llm/provider"
+	"gitee.com/meng-cl/goagent/llm"
+	"gitee.com/meng-cl/goagent/llm/provider"
 )
 
 // Model 是 Stagehand 推理使用的一个 LLM 出口。

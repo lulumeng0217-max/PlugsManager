@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
-// Register 把 7 个 browser_* 工具加入注册表。
+// Register 把 browser_* 工具加入注册表。
 //
 // 这是本包唯一的装配入口：不 import tools/register，也不 import 任何 UI 包。
 func (m *Manager) Register(registry *agent.Registry) error {
@@ -23,6 +23,9 @@ func (m *Manager) Register(registry *agent.Registry) error {
 		NewObserveTool(m),
 		NewExtractTool(m),
 		NewScreenshotTool(m),
+		NewWaitTool(m),
+		NewUploadTool(m),
+		NewViewportTool(m),
 		NewCloseTool(m),
 		NewFlowTool(m),
 		NewFlowBatchTool(m),

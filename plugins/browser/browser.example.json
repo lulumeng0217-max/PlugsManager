@@ -12,12 +12,30 @@
   "profileRoot": "",
   "flowsDir": "flows",
   "flowTimeout": "10m",
+  // flowExtractCacheTTL: flow 里 extract 结果的缓存时效，默认 24h。
+  // 缓存键是 URL + 标题 + instruction + schema，不含时间；没有时效的话，
+  // 同一份 flow 第二次跑会直接返回上一次的数据（browser_flow(refresh=true) 可强制重抽）。
+  "flowExtractCacheTTL": "24h",
   "allowedDomains": [],
+  // blockedDomains: 一律拒绝的域：导航层直接报错，浏览器层还会拦掉这些主机的请求（含子资源）。
+  // 用来挡统计 / 广告 / 客服浮窗，networkidle 更早到、快照也更干净。例如：
+  // "blockedDomains": ["google-analytics.com", "googletagmanager.com", "hotjar.com"],
+  // 说明：浏览器级策略是精确主机匹配，这里会自动展开成「域 + *.域」；单标签主机（localhost）只在导航层生效。
+  "blockedDomains": [],
+  // enforceAllowedDomains: 把 allowedDomains 也变成网络级白名单（默认 false）。
+  // 实测网络级策略会连带拦掉非白名单主机上的 CSS/JS/图片，依赖第三方 CDN 的站点会直接变样；
+  // 只在“只允许访问某几个站”的场景打开。
+  "enforceAllowedDomains": false,
   "allowPrivateNetworks": false,
   "domSettleTimeout": "3s",
   "actTimeout": "3m",
   "maxExtractChars": 200000,
   "screenshotToModel": true,
+  // selfHeal: 记录的选择器失效时让 Stagehand 重新推理一次并重试,默认 true。
+  // 关掉后回放失败就直接报错(flow 仍有 fallback.act 兜底)。
+  "selfHeal": true,
+  // extractIframes: 抽取快照是否遍历 iframe,默认 false(遍历慢,也常带来噪声)。
+  "extractIframes": false,
   // Stagehand(browser_act / observe / extract)用的模型,填模型目录(llm.json)里的 CatalogID。
   // 不写 = 跟随发起调用的 Agent 当前的模型(推荐);环境变量 AIAGENT_BROWSER_MODEL 优先级最高。
   // 想固定成某个模型时,取消下面其中一行的注释(只留一行),改完重启 goagent:

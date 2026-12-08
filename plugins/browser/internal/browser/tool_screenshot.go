@@ -6,19 +6,20 @@ import (
 	"fmt"
 	"time"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 var screenshotSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
     "page_id":   {"type": "string", "description": "截哪个标签；省略时用当前活跃标签"},
-    "full_page": {"type": "boolean", "description": "true 截整页（包括滚动区域），默认只截当前视口"}
+    "full_page": {"type": "boolean", "description": "true 截整页（包括滚动区域），默认只截当前视口"},
+    "format":    {"type": "string", "enum": ["png", "pdf"], "description": "png = 页面截图（默认）；pdf = 走 Chrome 打印管线导出当前页面，适合当交付物"}
   },
   "additionalProperties": false
 }`)
 
-// ScreenshotTool 截取页面并作为图片附件返回。
+// ScreenshotTool 截取页面并作为图片附件返回；format=pdf 时导出 PDF。
 type ScreenshotTool struct{ mgr *Manager }
 
 var _ agent.Tool = (*ScreenshotTool)(nil)
@@ -29,23 +30,25 @@ func (*ScreenshotTool) Name() string { return "browser_screenshot" }
 
 func (*ScreenshotTool) Description() string {
 	return "截取指定标签的页面截图，图片会直接展示在对话里。用于确认页面状态、给用户看执行结果，或在 act 失败时排查页面。" +
-		"full_page=true 截整页，否则只截当前视口。"
+		"full_page=true 截整页，否则只截当前视口；format=pdf 导出 PDF（适合交付/存档，不做视觉回灌）。"
 }
 
 func (*ScreenshotTool) Schema() json.RawMessage { return screenshotSchema }
 
 func (*ScreenshotTool) Effect() agent.Effect { return agent.EffectRead }
 
-func (*ScreenshotTool) ToolTimeout() time.Duration { return 60 * time.Second }
+func (*ScreenshotTool) ToolTimeout() time.Duration { return 120 * time.Second }
 
 func (t *ScreenshotTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResult, error) {
 	var in struct {
 		PageID   string `json:"page_id"`
 		FullPage bool   `json:"full_page"`
+		Format   string `json:"format"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return agent.FailCode(agent.CodeInvalidArgs, "browser_screenshot: "+err.Error()), nil
 	}
+	format := firstNonEmpty(in.Format, "png")
 
 	h, err := t.mgr.AcquirePage(ctx, scopeOf(ctx), in.PageID)
 	if err != nil {
@@ -53,17 +56,34 @@ func (t *ScreenshotTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 	}
 	defer h.Release()
 
+	stamp := time.Now().Format("20060102-150405")
+	if format == "pdf" {
+		data, err := h.Page().PDF(ctx, PDFOptions{PrintBackground: true})
+		if err != nil {
+			return toolError("browser_screenshot", err)
+		}
+		return agent.ToolResult{
+			Content: fmt.Sprintf("已导出 PDF（page_id=%s）。", h.ID),
+			Data:    mustJSON(map[string]any{"pageId": h.ID, "format": "pdf"}),
+			Attachments: []agent.ToolAttachment{{
+				Kind:     "file",
+				Name:     fmt.Sprintf("browser-%s.pdf", stamp),
+				MIMEType: "application/pdf",
+				Data:     data,
+			}},
+		}, nil
+	}
+
 	data, err := h.Page().Screenshot(ctx, in.FullPage)
 	if err != nil {
 		return toolError("browser_screenshot", err)
 	}
-	name := fmt.Sprintf("browser-%s.png", time.Now().Format("20060102-150405"))
 	res := agent.ToolResult{
 		Content: fmt.Sprintf("已截取页面截图（page_id=%s，full_page=%v）。", h.ID, in.FullPage),
 		Data:    mustJSON(map[string]any{"pageId": h.ID, "fullPage": in.FullPage}),
 		Attachments: []agent.ToolAttachment{{
 			Kind:     "image",
-			Name:     name,
+			Name:     fmt.Sprintf("browser-%s.png", stamp),
 			MIMEType: "image/png",
 			Data:     data,
 		}},

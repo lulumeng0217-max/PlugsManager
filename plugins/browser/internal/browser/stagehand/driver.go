@@ -18,8 +18,8 @@ import (
 
 	sh "github.com/browserbase/stagehand/packages/sdk-go/v4"
 
-	"goagent/llm"
-	"goagent/plugins/external/browser/internal/browser"
+	"gitee.com/meng-cl/goagent/llm"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
 )
 
 // Options 配置驱动。
@@ -215,6 +215,21 @@ func (r *runtime) Metrics(ctx context.Context) (browser.Metrics, error) {
 	}, nil
 }
 
+// SetDomainPolicy 在浏览器上下文层设置域名策略。
+//
+// 这是网络级策略（实测：allowed 列表会让不在列表里的主机上的 CSS/图片直接加载失败，
+// 导航也会被拦成 chrome-error 页），因此允许列表只适合完全可信的单站场景；
+// Manager 默认只用 blocked 列表。
+func (r *runtime) SetDomainPolicy(ctx context.Context, allowed, blocked []string) error {
+	if len(allowed) == 0 && len(blocked) == 0 {
+		return wrapErr(r.ctx.SetDomainPolicy(ctx, nil))
+	}
+	return wrapErr(r.ctx.SetDomainPolicy(ctx, &sh.DomainPolicy{
+		AllowedDomains: allowed,
+		BlockedDomains: blocked,
+	}))
+}
+
 func (r *runtime) Close(ctx context.Context) error {
 	if r.logger != nil && r.client != nil {
 		// 关闭过程本身可能已经失败，用量只是诊断信息，读不到就算了。
@@ -264,8 +279,15 @@ func (p *page) Title(ctx context.Context) (string, error) {
 }
 
 func (p *page) Goto(ctx context.Context, url string) error {
-	_, err := p.p.Goto(ctx, url, nil)
-	return wrapErr(err)
+	if _, err := p.p.Goto(ctx, url, nil); err != nil {
+		return wrapErr(err)
+	}
+	// 域名策略拦截、DNS 失败、拒绝连接时，Chrome 会停在 chrome-error:// 错误页，
+	// 而 Goto 本身不报错。补一次检查，避免把错误页当成正常页面继续点击/抽取。
+	if u, err := p.p.URL(ctx); err == nil && strings.HasPrefix(strings.ToLower(u), "chrome-error://") {
+		return fmt.Errorf("浏览器打不开 %s：页面停在 chrome-error（地址不可达，或被 allowedDomains / blockedDomains 拦截）", url)
+	}
+	return nil
 }
 
 func (p *page) Reload(ctx context.Context) error {
@@ -699,9 +721,34 @@ func (p *page) execAction(ctx context.Context, a browser.ObserveAction) error {
 	case "prevchunk":
 		_, err := p.p.Evaluate(ctx, "window.scrollBy(0, -Math.round(window.innerHeight * 0.9))")
 		return wrapErr(err)
+	case "drag", "dragto", "draganddrop":
+		return p.execDrag(ctx, a)
 	default:
 		return fmt.Errorf("不支持的动作 method: %q", a.Method)
 	}
+}
+
+// execDrag 处理 drag / dragTo / dragAndDrop：
+// arguments 只有一个值时当目标选择器，两个值时当落点坐标。
+func (p *page) execDrag(ctx context.Context, a browser.ObserveAction) error {
+	if strings.TrimSpace(a.Selector) == "" {
+		return errors.New("drag 缺少起点 selector")
+	}
+	if len(a.Arguments) == 0 {
+		return errors.New("drag 缺少落点：arguments[0] 写目标 selector，或传两个数字当落点坐标")
+	}
+	req := browser.DragRequest{From: a.Selector}
+	if len(a.Arguments) >= 2 {
+		x, errX := strconv.ParseFloat(strings.TrimSpace(a.Arguments[0]), 64)
+		y, errY := strconv.ParseFloat(strings.TrimSpace(a.Arguments[1]), 64)
+		if errX != nil || errY != nil {
+			return fmt.Errorf("drag 落点坐标不是数字: %q, %q", a.Arguments[0], a.Arguments[1])
+		}
+		req.ToPoint = &browser.Point{X: x, Y: y}
+	} else {
+		req.To = a.Arguments[0]
+	}
+	return p.Drag(ctx, req)
 }
 
 // actionMethodKey 把 method 归一成比较用的键：转小写并去掉 - _ 空格，
@@ -991,6 +1038,113 @@ func (p *page) SetFiles(ctx context.Context, selector string, paths []string, ti
 	}
 	loc := p.p.Locator(browser.NormalizeSelector(selector))
 	return wrapErr(loc.SetInputFiles(ctx, files, locatorOpts(timeout)...))
+}
+
+// SetViewport 设置当前标签页的视口尺寸（CSS 像素）。
+//
+// 它是页级设置、会一直生效，直到再次修改或标签页关闭；响应式页面（CMS 列表在窄屏
+// 会变成汉堡菜单）和“截图尺寸固定”的场景都靠它。
+func (p *page) SetViewport(ctx context.Context, width, height int, deviceScaleFactor float64) error {
+	opts := &sh.PageSetViewportSizeOptions{}
+	if deviceScaleFactor > 0 {
+		v := deviceScaleFactor
+		opts.DeviceScaleFactor = &v
+	}
+	return wrapErr(p.p.SetViewportSize(ctx, width, height, opts))
+}
+
+// Drag 在两个元素之间拖拽（可排序列表、拖拽上传区）。
+//
+// SDK 的 DragAndDrop 只接受坐标，所以先用 locator.centroid 把两端换算成视口坐标。
+// 鼠标事件只能落在视口内，因此两端都先滚进屏幕；滚动可能把另一端挤出去，
+// 这种情况直接报错让调用方先手工调整，而不是拖到一个错的位置。
+func (p *page) Drag(ctx context.Context, req browser.DragRequest) error {
+	from := strings.TrimSpace(req.From)
+	to := strings.TrimSpace(req.To)
+	if from == "" {
+		return errors.New("drag: 缺少起点 selector")
+	}
+	if to == "" && req.ToPoint == nil {
+		return errors.New("drag: 缺少落点（to 选择器或 to_x/to_y 坐标）")
+	}
+
+	start, err := p.dragPoint(ctx, from, req.Timeout)
+	if err != nil {
+		return err
+	}
+	var drop browser.Point
+	if to != "" {
+		if drop, err = p.dragPoint(ctx, to, req.Timeout); err != nil {
+			return err
+		}
+	} else {
+		drop = *req.ToPoint
+	}
+
+	if vp, err := p.viewportSize(ctx); err == nil && (!inViewport(start, vp) || !inViewport(drop, vp)) {
+		return fmt.Errorf("drag: 两端没有同时落在视口内（起点 %.0f,%.0f 落点 %.0f,%.0f，视口 %.0f×%.0f）；先把两个元素滚到相邻位置再拖",
+			start.X, start.Y, drop.X, drop.Y, vp.X, vp.Y)
+	}
+
+	opts := &sh.PageDragAndDropOptions{}
+	if req.Steps > 0 {
+		steps := req.Steps
+		opts.Steps = &steps
+	}
+	return wrapErr(p.p.DragAndDrop(ctx, start.X, start.Y, drop.X, drop.Y, opts))
+}
+
+// dragPoint 把元素滚进视口后取它的中心坐标。
+func (p *page) dragPoint(ctx context.Context, selector string, timeout time.Duration) (browser.Point, error) {
+	if err := p.ensureVisible(ctx, selector); err != nil {
+		return browser.Point{}, err
+	}
+	c, err := p.p.Locator(browser.NormalizeSelector(selector)).Centroid(ctx, locatorOpts(timeout)...)
+	if err != nil {
+		return browser.Point{}, wrapErr(err)
+	}
+	return browser.Point{X: c.X, Y: c.Y}, nil
+}
+
+// ensureVisible 把元素滚进视口；已经完整可见就不动（避免把另一端挤出屏幕）。
+func (p *page) ensureVisible(ctx context.Context, selector string) error {
+	selJSON, _ := json.Marshal(browser.NormalizeSelector(selector))
+	expr := fmt.Sprintf(`(() => {
+  const el = %s;
+  if (!el) return 'missing';
+  const r = el.getBoundingClientRect();
+  const w = window.innerWidth, h = window.innerHeight;
+  if (r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= h && r.right <= w) return 'ok';
+  el.scrollIntoView({block: 'center', inline: 'center'});
+  return 'scrolled';
+})()`, selectorExpr(selJSON))
+	raw, err := p.p.Evaluate(ctx, expr)
+	if err != nil {
+		return wrapErr(err)
+	}
+	var status string
+	_ = json.Unmarshal(raw, &status)
+	if status == "missing" {
+		return fmt.Errorf("找不到元素 %s", selector)
+	}
+	return nil
+}
+
+// viewportSize 读当前视口尺寸，用来判断拖拽坐标是否落在可交互区域内。
+func (p *page) viewportSize(ctx context.Context) (browser.Point, error) {
+	raw, err := p.p.Evaluate(ctx, `[window.innerWidth, window.innerHeight]`)
+	if err != nil {
+		return browser.Point{}, wrapErr(err)
+	}
+	var v []float64
+	if err := json.Unmarshal(raw, &v); err != nil || len(v) != 2 {
+		return browser.Point{}, errors.New("读取视口尺寸失败")
+	}
+	return browser.Point{X: v[0], Y: v[1]}, nil
+}
+
+func inViewport(pt, vp browser.Point) bool {
+	return pt.X >= 0 && pt.Y >= 0 && pt.X <= vp.X && pt.Y <= vp.Y
 }
 
 func (p *page) Close(ctx context.Context) error { return wrapErr(p.p.Close(ctx)) }

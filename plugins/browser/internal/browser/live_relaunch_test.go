@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"goagent/agent"
-	"goagent/plugins/external/browser/internal/browser"
-	stagehanddriver "goagent/plugins/external/browser/internal/browser/stagehand"
+	"gitee.com/meng-cl/goagent/agent"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	stagehanddriver "github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/stagehand"
 )
 
 // 回归验证：用户手动关掉 Chrome 窗口后，browser_open 必须能自己重新拉起浏览器。

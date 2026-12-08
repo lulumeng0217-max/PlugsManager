@@ -32,6 +32,8 @@ type FlowResult struct {
 	Checkpoint int `json:"-"`
 	// Screenshots 是失败时抓的图，由工具层转成附件。
 	Screenshots [][]byte `json:"-"`
+	// Files 是 screenshot(format=pdf) 导出的 PDF，由工具层转成文件附件。
+	Files [][]byte `json:"-"`
 	// Cause 保留原始错误，工具层用 errors.Is 判断是否 runtime 失联。
 	Cause error `json:"-"`
 }
@@ -40,8 +42,14 @@ type FlowRunOptions struct {
 	Vars         map[string]string
 	Lock         *flowLock
 	ExtractCache *flowExtractCache
+	// ExtractCacheTTL 是抽取结果的时效；<=0 表示不限时。
+	ExtractCacheTTL time.Duration
+	// Refresh 为 true 时忽略已有抽取缓存，重新抽一遍（并覆盖缓存）。
+	Refresh bool
 	// CheckURL 对每次 goto 做域名策略校验（工具层传 Manager.policyCheck）。
 	CheckURL func(string) error
+	// ResolveFiles 校验 upload 步骤的本地路径（工具层传工作区限制）；nil 表示不校验。
+	ResolveFiles func([]string) ([]string, error)
 }
 
 type flowRun struct {
@@ -50,10 +58,13 @@ type flowRun struct {
 	res      *FlowResult
 	lock     *flowLock
 	cache    *flowExtractCache
+	cacheTTL time.Duration
+	refresh  bool
 	vars     map[string]string
 	via      map[string]string
 	tokens   map[string]int
 	checkURL func(string) error
+	files    func([]string) ([]string, error)
 }
 
 // RunFlow 执行 flow；startIndex 用于崩溃恢复（从最近的 checkpoint 重跑）。
@@ -82,7 +93,9 @@ func RunFlow(ctx context.Context, page Page, f *Flow, startIndex int, res *FlowR
 
 	r := &flowRun{
 		page: page, flow: f, res: res, lock: opts.Lock, cache: opts.ExtractCache, vars: vars,
+		cacheTTL: opts.ExtractCacheTTL, refresh: opts.Refresh,
 		via: map[string]string{}, tokens: map[string]int{}, checkURL: opts.CheckURL,
+		files: opts.ResolveFiles,
 	}
 
 	// start 是隐式的第一个 checkpoint：恢复时如果 checkpoint 就在第一步，不必重复导航。
@@ -155,17 +168,7 @@ func (r *flowRun) execStep(ctx context.Context, st FlowStep, vars map[string]str
 	do := strings.ToLower(strings.TrimSpace(st.Do))
 	switch do {
 	case "goto":
-		u, err := RenderVars(st.URL, vars)
-		if err != nil {
-			return err
-		}
-		if r.checkURL != nil {
-			if err := r.checkURL(u); err != nil {
-				return err
-			}
-		}
-		r.via[st.ID] = "builtin"
-		return r.page.Goto(ctx, u)
+		return r.execGoto(ctx, st, vars)
 	case "click", "dblclick", "hover", "fill", "type", "select":
 		return r.execAction(ctx, st, do, vars)
 	case "press":
@@ -180,16 +183,49 @@ func (r *flowRun) execStep(ctx context.Context, st FlowStep, vars map[string]str
 		return r.page.WaitFor(ctx, st.Selector, st.State, stepTimeout(st, 30*time.Second))
 	case "wait":
 		r.via[st.ID] = "builtin"
-		d := stepTimeout(st, time.Second)
-		if d > 5*time.Minute {
-			d = 5 * time.Minute
+		// 三种等待共用一步：state → 等加载状态；expression → 页面内轮询 JS；都没有 → 固定 sleep。
+		if state := strings.TrimSpace(st.State); state != "" {
+			return r.page.WaitForLoad(ctx, state, waitTimeout(st, 30*time.Second))
 		}
+		if expr := strings.TrimSpace(st.Expression); expr != "" {
+			return r.page.WaitForFunction(ctx, expr, waitTimeout(st, 30*time.Second))
+		}
+		d := waitTimeout(st, time.Second)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(d):
 			return nil
 		}
+	case "upload":
+		paths := make([]string, 0, len(st.Values))
+		for _, raw := range st.Values {
+			v, err := RenderVars(raw, vars)
+			if err != nil {
+				return err
+			}
+			paths = append(paths, v)
+		}
+		if r.files != nil {
+			// 和 browser_upload 一样收口到工作区：flow 文件不能变成读任意本地文件的入口。
+			resolved, err := r.files(paths)
+			if err != nil {
+				return err
+			}
+			paths = resolved
+		}
+		r.via[st.ID] = "builtin"
+		return r.page.SetFiles(ctx, st.Selector, paths, stepTimeout(st, 20*time.Second))
+	case "drag":
+		to, err := RenderVars(st.To, vars)
+		if err != nil {
+			return err
+		}
+		r.via[st.ID] = "builtin"
+		return r.page.Drag(ctx, DragRequest{From: st.Selector, To: to, Timeout: stepTimeout(st, 20*time.Second)})
+	case "viewport":
+		r.via[st.ID] = "builtin"
+		return r.page.SetViewport(ctx, st.Width, st.Height, 0)
 	case "text":
 		text, err := r.page.InnerText(ctx, st.Selector, stepTimeout(st, 20*time.Second))
 		if err != nil {
@@ -226,18 +262,67 @@ func (r *flowRun) execStep(ctx context.Context, st FlowStep, vars map[string]str
 		r.via[st.ID] = "builtin"
 		return r.execAssert(ctx, st, vars)
 	case "screenshot":
-		shot, err := r.page.Screenshot(ctx, true)
+		r.via[st.ID] = "builtin"
+		if strings.EqualFold(strings.TrimSpace(st.Format), "pdf") {
+			data, err := r.page.PDF(ctx, PDFOptions{PrintBackground: true})
+			if err != nil {
+				return err
+			}
+			r.res.Files = append(r.res.Files, data)
+			return nil
+		}
+		fullPage := true
+		if st.FullPage != nil {
+			fullPage = *st.FullPage
+		}
+		shot, err := r.page.Screenshot(ctx, fullPage)
 		if err != nil {
 			return err
 		}
 		r.res.Screenshots = append(r.res.Screenshots, shot)
-		r.via[st.ID] = "builtin"
 		return nil
 	case "foreach":
 		return r.execForeach(ctx, st, vars)
 	default:
 		return fmt.Errorf("flow: step %q 不支持 do=%q", st.ID, st.Do)
 	}
+}
+
+// execGoto 处理导航步骤：有 navigation 时走历史/刷新，否则按 url 打开。
+//
+// navigation 不给 URL 也算合法（回放"点进详情页后返回列表"这类流程靠它）。
+func (r *flowRun) execGoto(ctx context.Context, st FlowStep, vars map[string]string) error {
+	r.via[st.ID] = "builtin"
+	switch strings.ToLower(strings.TrimSpace(st.Navigation)) {
+	case "back":
+		return r.page.GoBack(ctx)
+	case "forward":
+		return r.page.GoForward(ctx)
+	case "reload":
+		return r.page.Reload(ctx)
+	case "", "goto":
+	default:
+		return fmt.Errorf("flow: step %q 的 navigation 只能是 back/forward/reload，收到 %q", st.ID, st.Navigation)
+	}
+	u, err := RenderVars(st.URL, vars)
+	if err != nil {
+		return err
+	}
+	if r.checkURL != nil {
+		if err := r.checkURL(u); err != nil {
+			return err
+		}
+	}
+	return r.page.Goto(ctx, u)
+}
+
+// waitTimeout 给等待类步骤收口上限，避免一个手写的 timeout_ms 把整轮 flow 拖死。
+func waitTimeout(st FlowStep, fallback time.Duration) time.Duration {
+	d := stepTimeout(st, fallback)
+	if d > 5*time.Minute {
+		d = 5 * time.Minute
+	}
+	return d
 }
 
 func (r *flowRun) execAction(ctx context.Context, st FlowStep, do string, vars map[string]string) error {
@@ -356,9 +441,11 @@ func (r *flowRun) execExtract(ctx context.Context, st FlowStep, vars map[string]
 	title, _ := r.page.Title(ctx)
 	scopeKey := st.Within + "\x00" + strings.Join(st.Ignore, "\x00") + "\x00" + strconv.FormatBool(st.Visual)
 	key := extractCacheKey(u, title, instruction, scopeKey, st.Schema)
-	if v, ok := r.cache.Get(key); ok {
-		r.via[st.ID] = "cache"
-		return r.putRaw(st.ID, v)
+	if !r.refresh {
+		if v, ok := r.cache.Get(key, time.Now(), r.cacheTTL); ok {
+			r.via[st.ID] = "cache"
+			return r.putRaw(st.ID, v)
+		}
 	}
 	raw, err := r.page.Extract(ctx, ExtractRequest{
 		Instruction: instruction,
@@ -370,7 +457,7 @@ func (r *flowRun) execExtract(ctx context.Context, st FlowStep, vars map[string]
 		return err
 	}
 	r.via[st.ID] = "extract"
-	r.cache.Set(key, raw)
+	r.cache.Set(key, raw, time.Now())
 	return r.putRaw(st.ID, raw)
 }
 

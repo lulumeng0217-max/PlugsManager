@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"goagent/plugins/jsonrpc"
-	"goagent/plugins/proto/pluginv1"
-	"goagent/plugins/sdk"
+	"gitee.com/meng-cl/goagent/plugins/jsonrpc"
+	"gitee.com/meng-cl/goagent/plugins/proto/pluginv1"
+	"gitee.com/meng-cl/goagent/plugins/sdk"
 )
 
 // noShellEnv 清掉壳注入的环境变量，模拟 CLI / -demo / 单测。

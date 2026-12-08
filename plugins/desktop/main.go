@@ -3,7 +3,7 @@
 //
 // 构建：
 //
-//	go build -o bin/plugin-desktop.exe ./plugins/external/desktop
+//	go build -o bin/plugin-desktop.exe ./plugins/desktop
 //
 // 挂载（goagent.json 的 plugins section）：
 //
@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"os"
 
-	"goagent/plugins/sdk"
+	"gitee.com/meng-cl/goagent/plugins/sdk"
 )
 
 func main() {

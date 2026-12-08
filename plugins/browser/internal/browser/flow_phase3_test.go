@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"goagent/agent"
-	"goagent/llm"
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/fake"
+	"gitee.com/meng-cl/goagent/agent"
+	"gitee.com/meng-cl/goagent/llm"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/fake"
 )
 
 func TestFlowBatchRunsSlotsInParallel(t *testing.T) {
@@ -159,8 +159,8 @@ func TestFlowRecordBuildsSkeletonFromMessages(t *testing.T) {
 	if f.Steps[2].Do != "extract" || f.Steps[2].Instruction != "抽取标题" {
 		t.Fatalf("extract step = %+v", f.Steps[2])
 	}
-	if !strings.Contains(res.Content, "跳过 1 条") {
-		t.Fatalf("content 应说明跳过数量: %s", res.Content)
+	if !strings.Contains(res.Content, "跳过的调用（1）") || !strings.Contains(res.Content, "失败的动作") {
+		t.Fatalf("content 应说明跳过了哪一次调用、为什么: %s", res.Content)
 	}
 }
 

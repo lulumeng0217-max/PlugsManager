@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"goagent/agent"
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/fake"
+	"gitee.com/meng-cl/goagent/agent"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/fake"
 )
 
 // 同一工作区的两个会话（主会话 + 子 Agent）共用一个 Chrome：只启动一次（同一个 profile

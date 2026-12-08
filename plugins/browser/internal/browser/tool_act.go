@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 var actSchema = json.RawMessage(`{
@@ -16,8 +16,8 @@ var actSchema = json.RawMessage(`{
     "instruction": {"type": "string", "description": "要做的一件事，用自然语言描述（例如 点击登录按钮 / 在搜索框输入 Stagehand）；也用于向用户说明这次动作"},
     "page_id":     {"type": "string", "description": "在哪个标签执行；省略时用当前活跃标签"},
     "selector":    {"type": "string", "description": "可选：browser_observe 返回的 selector。给出后按 method/arguments 直接执行，不再让模型重新找元素；元素在 SVG 里时会自动退到其 HTML 包装元素"},
-    "method":      {"type": "string", "description": "配合 selector 的动作，默认 click。支持 click / double_click / hover / fill / type / select / press / scroll_to / next_chunk / prev_chunk；browser_observe 返回的 method 可原样传入"},
-    "arguments":   {"type": "array", "items": {"type": "string"}, "description": "配合 selector 的参数：fill/type 传文本，select 传选项值，press 传键名（例如 Enter），scroll_to 传百分比（例如 50 或 50%）"},
+    "method":      {"type": "string", "description": "配合 selector 的动作，默认 click。支持 click / double_click / hover / fill / type / select / press / scroll_to / next_chunk / prev_chunk / drag；browser_observe 返回的 method 可原样传入"},
+    "arguments":   {"type": "array", "items": {"type": "string"}, "description": "配合 selector 的参数：fill/type 传文本，select 传选项值，press 传键名（例如 Enter），scroll_to 传百分比（例如 50 或 50%），drag 传落点 selector 或两个数字（to_x, to_y）"},
     "variables":   {"type": "object", "additionalProperties": {"type": "string"}, "description": "可选的变量，例如 {\"email\":\"a@b.com\"}；instruction 里用 %name% 引用，敏感值不会进入提示词"},
     "within":      {"type": "string", "description": "可选：只在这个容器内找元素（CSS 或 XPath，例如 #main 或 xpath=//table）。页面很大时能显著减少 token 与耗时"},
     "ignore":      {"type": "array", "items": {"type": "string"}, "description": "可选：排除这些子树（CSS 或 XPath，例如导航、cookie 弹窗、广告位）"},
@@ -37,7 +37,7 @@ func NewActTool(mgr *Manager) *ActTool { return &ActTool{mgr: mgr} }
 func (*ActTool) Name() string { return "browser_act" }
 
 func (*ActTool) Description() string {
-	return "在浏览器里执行一个动作（点击、输入、滚动、提交等），直接执行，不需要用户确认。" +
+	return "在浏览器里执行一个动作（点击、输入、滚动、拖拽、提交等），直接执行，不需要用户确认。" +
 		"最稳的用法：先用 browser_observe 找到元素，再把返回的 selector 和 method 传给本工具，走确定性执行；" +
 		"不给 selector 时按 instruction 让动作模型自己找元素，适合确实不知道元素在哪的场景。" +
 		"页面很大时用 within 把范围收在一个容器里，用 ignore 排除导航/弹窗/广告，token 与耗时都会明显下降。" +
@@ -97,7 +97,7 @@ func (t *ActTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResu
 		method, ok := canonicalActMethod(in.Method)
 		if !ok {
 			return agent.FailCode(agent.CodeInvalidArgs,
-				"browser_act: method 只能是 click/double_click/hover/fill/type/select/press/scroll_to/next_chunk/prev_chunk，收到 "+
+				"browser_act: method 只能是 click/double_click/hover/fill/type/select/press/scroll_to/next_chunk/prev_chunk/drag，收到 "+
 					strings.TrimSpace(in.Method)), nil
 		}
 		action := ObserveAction{
@@ -186,6 +186,8 @@ func canonicalActMethod(method string) (string, bool) {
 		return "next_chunk", true
 	case "prevchunk":
 		return "prev_chunk", true
+	case "drag", "dragto", "draganddrop":
+		return "drag", true
 	default:
 		return "", false
 	}

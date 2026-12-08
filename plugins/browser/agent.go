@@ -11,7 +11,7 @@ package main
 import (
 	_ "embed"
 
-	"goagent/plugins/sdk"
+	"gitee.com/meng-cl/goagent/plugins/sdk"
 )
 
 //go:embed agent.md
@@ -27,6 +27,9 @@ var browserAgentTools = []string{
 	"browser_observe",
 	"browser_extract",
 	"browser_screenshot",
+	"browser_wait",
+	"browser_upload",
+	"browser_viewport",
 	"browser_close",
 	"browser_flow",
 	"browser_flow_batch",

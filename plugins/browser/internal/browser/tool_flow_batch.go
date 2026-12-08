@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 var flowBatchSchema = json.RawMessage(`{
@@ -24,6 +24,7 @@ var flowBatchSchema = json.RawMessage(`{
           "slot": {"type": "integer", "minimum": 1},
           "vars": {"type": "object", "additionalProperties": {"type": "string"}},
           "dry_run": {"type": "boolean"},
+          "refresh": {"type": "boolean"},
           "keep_tab": {"type": "boolean"}
         },
         "required": ["flow"],

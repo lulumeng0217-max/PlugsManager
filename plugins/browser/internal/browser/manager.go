@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 // 页表相关错误；工具层会映射成 not_found / invalid_args / internal。
@@ -157,7 +158,7 @@ func New(cfg Config, deps Deps) (*Manager, error) {
 		cfg:          cfg,
 		deps:         deps,
 		logger:       logger,
-		policy:       NewPolicy(cfg.AllowedDomains, !cfg.AllowPrivateNetworks),
+		policy:       NewPolicy(cfg.AllowedDomains, cfg.BlockedDomains, !cfg.AllowPrivateNetworks),
 		now:          time.Now,
 		runtimes:     make(map[string]*userRuntime),
 		sessionSlots: make(map[string]int),
@@ -181,6 +182,52 @@ func (m *Manager) Config() Config { return m.cfg }
 // Policy 返回 URL 策略，工具层复用同一个实例。
 func (m *Manager) policyCheck(raw string) error { return m.policy.Check(raw) }
 
+// applyDomainPolicy 把配置里的域名策略下发到浏览器上下文（网络级）。
+//
+// blocked 列表总是下发：它拦掉统计/广告/客服浮窗一类第三方噪声，networkidle
+// 更早到、快照更干净。allowed 默认只做导航层校验，只有 EnforceAllowedDomains
+// 打开时才变成网络级白名单——实测网络级策略会连带拦掉非白名单主机上的 CSS/JS/图片。
+func (m *Manager) applyDomainPolicy(ctx context.Context, rt Runtime) error {
+	allowed := m.policy.AllowedDomains()
+	if !m.cfg.EnforceAllowedDomains {
+		allowed = nil
+	}
+	blocked := m.policy.BlockedDomains()
+	if len(allowed) == 0 && len(blocked) == 0 {
+		return nil
+	}
+	allowedPatterns, skipped := browserPatterns(allowed)
+	blockedPatterns, skippedBlocked := browserPatterns(blocked)
+	skipped = append(skipped, skippedBlocked...)
+	if len(skipped) > 0 {
+		m.logger.Warn("这些域名浏览器级策略不认（单标签主机，如 localhost），只在导航层生效",
+			"domains", skipped)
+	}
+	if len(allowedPatterns) == 0 && len(blockedPatterns) == 0 {
+		return nil
+	}
+	return rt.SetDomainPolicy(ctx, allowedPatterns, blockedPatterns)
+}
+
+// browserPatterns 把域名列表转成浏览器端认识的模式。
+//
+// 浏览器级策略是精确主机匹配：实测 blocked=[bar.localhost] 不会拦 x.bar.localhost，
+// 要覆盖子域必须写 *.bar.localhost；而单标签主机（localhost）会被直接拒绝。
+// 这里把每个域展开成「域 + *.域」，与 Policy.Check 的“域及其子域”语义对齐。
+func browserPatterns(domains []string) (patterns, skipped []string) {
+	for _, d := range domains {
+		if !strings.Contains(d, ".") {
+			skipped = append(skipped, d)
+			continue
+		}
+		patterns = append(patterns, d)
+		if net.ParseIP(d) == nil {
+			patterns = append(patterns, "*."+d)
+		}
+	}
+	return patterns, skipped
+}
+
 // launchConfig 生成某个槽位的启动参数：profile 目录按任务工作区 + 槽位解析，并确保目录存在。
 // gate 是这个浏览器的模型 gate：Generate 回调经它找回当前调用方。
 func (m *Manager) launchConfig(scope agent.RequestScope, slot int, gate *modelGate) LaunchConfig {
@@ -200,6 +247,8 @@ func (m *Manager) launchConfig(scope agent.RequestScope, slot int, gate *modelGa
 		AcceptDownloads:     m.cfg.AcceptDownloads,
 		Args:                m.cfg.Args,
 		DOMSettleTimeout:    m.cfg.DOMSettleTimeout.D(),
+		SelfHeal:            m.cfg.SelfHealEnabled(),
+		IncludeIframes:      m.cfg.ExtractIframesEnabled(),
 		MaxExtractChars:     m.cfg.MaxExtractChars,
 		Generate:            gate.generate(m.deps.Generate),
 	}
@@ -324,6 +373,11 @@ func (m *Manager) acquireRuntime(ctx context.Context, scope agent.RequestScope, 
 	rt, err := m.deps.Driver.Launch(ctx, m.launchConfig(scope, slot, gate))
 	if err != nil {
 		return nil, fmt.Errorf("browser: launch: %w", err)
+	}
+	if err := m.applyDomainPolicy(ctx, rt); err != nil {
+		// 下发失败不阻断启动：导航层的 policy.Check 仍然生效，
+		// 只是少了网络级那一层（子资源与点击跳出不会被浏览器拦）。
+		m.logger.Warn("下发浏览器域名策略失败（导航层校验仍然生效）", "slot", slot, "err", err)
 	}
 
 	ur := &userRuntime{

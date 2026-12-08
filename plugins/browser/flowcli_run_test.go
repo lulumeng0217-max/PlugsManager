@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/fake"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/fake"
 )
 
 // flowEnv 准备一个带 flows 目录和 browser.json 的工作目录,并通过 AIAGENT_BROWSER_CONFIG 指向它。

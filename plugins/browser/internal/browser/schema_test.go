@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"goagent/plugins/external/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
 )
 
 func TestValidateJSONSchema(t *testing.T) {

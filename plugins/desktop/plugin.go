@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"goagent/plugins/sdk"
+	"gitee.com/meng-cl/goagent/plugins/sdk"
 )
 
 const (

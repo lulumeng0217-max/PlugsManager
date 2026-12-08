@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"goagent/agent"
-	llmconfig "goagent/llm/config"
-	"goagent/plugins/external/browser/internal/browser"
-	stagehanddriver "goagent/plugins/external/browser/internal/browser/stagehand"
+	"gitee.com/meng-cl/goagent/agent"
+	llmconfig "gitee.com/meng-cl/goagent/llm/config"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	stagehanddriver "github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/stagehand"
 )
 
 // 全链路验证：Manager + 7 个工具 + Stagehand 真 Chrome。

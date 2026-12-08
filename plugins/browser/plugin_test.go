@@ -17,16 +17,16 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"goagent/agent"
-	"goagent/core/kernel"
-	"goagent/core/pluginmgr"
-	"goagent/llm"
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/fake"
-	"goagent/plugins/extproc"
-	"goagent/plugins/host"
-	"goagent/plugins/proto/pluginv1"
-	"goagent/plugins/sdk"
+	"gitee.com/meng-cl/goagent/agent"
+	"gitee.com/meng-cl/goagent/core/kernel"
+	"gitee.com/meng-cl/goagent/core/pluginmgr"
+	"gitee.com/meng-cl/goagent/llm"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/fake"
+	"gitee.com/meng-cl/goagent/plugins/extproc"
+	"gitee.com/meng-cl/goagent/plugins/host"
+	"gitee.com/meng-cl/goagent/plugins/proto/pluginv1"
+	"gitee.com/meng-cl/goagent/plugins/sdk"
 )
 
 // 测试二进制自己扮演插件:PLUGIN_BROWSER_FAKE=1 时用假驱动运行 browser 插件;
@@ -265,7 +265,7 @@ func TestToolsMatchInProcessRegistration(t *testing.T) {
 	}
 	sort.Strings(gotNames)
 	sort.Strings(wantNames)
-	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") || len(wantNames) != 10 {
+	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") || len(wantNames) != 13 {
 		t.Fatalf("tools = %v, want %v", gotNames, wantNames)
 	}
 }
@@ -309,8 +309,8 @@ func TestBrowserAgentNeedsSubagentsGrant(t *testing.T) {
 	if n := len(e.agents.Definitions()); n != 0 {
 		t.Fatalf("%d definition(s) registered without the subagents grant", n)
 	}
-	if n := len(e.reg.List()); n != 10 {
-		t.Fatalf("%d tools registered, want 10", n)
+	if n := len(e.reg.List()); n != 13 {
+		t.Fatalf("%d tools registered, want 13", n)
 	}
 }
 
@@ -431,7 +431,8 @@ func TestInstructionsFitPromptLimitAndNameEveryTool(t *testing.T) {
 		t.Fatalf("instructions are %d characters, limit %d", n, host.MaxPromptSectionRunes)
 	}
 	for _, name := range []string{"browser_tabs", "browser_open", "browser_act", "browser_observe",
-		"browser_extract", "browser_screenshot", "browser_close", "browser_flow", "browser_flow_batch", "browser_flow_record"} {
+		"browser_extract", "browser_screenshot", "browser_close", "browser_flow", "browser_flow_batch", "browser_flow_record",
+		"browser_wait", "browser_upload", "browser_viewport"} {
 		if !strings.Contains(instructions, "`"+name+"`") {
 			t.Errorf("instructions do not mention %s", name)
 		}

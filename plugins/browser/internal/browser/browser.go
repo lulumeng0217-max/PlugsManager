@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"goagent/core/config"
-	"goagent/core/statedir"
+	"gitee.com/meng-cl/goagent/core/config"
+	"gitee.com/meng-cl/goagent/core/statedir"
 )
 
 // Config 是浏览器能力的启动配置，对应插件目录里的 browser.json（示例：browser.example.json）。
@@ -41,19 +41,36 @@ type Config struct {
 	FlowsDir string `json:"flowsDir"`
 	// FlowTimeout 是单次 browser_flow 的上限；<=0 使用默认 10m。
 	FlowTimeout Duration `json:"flowTimeout"`
+	// FlowExtractCacheTTL 是 flow 里 extract 结果的缓存时效；<=0 使用默认 24h。
+	// 缓存键含 URL/标题/instruction/schema（不含时间），所以必须有时效，
+	// 否则同一份 flow 第二次跑会直接返回上一次的数据。
+	FlowExtractCacheTTL Duration `json:"flowExtractCacheTTL"`
 
 	// IdleTimeout 是整浏览器空闲回收时间；<=0 使用默认 15m。
 	IdleTimeout Duration `json:"idleTimeout"`
 	// MaxPages 限制单个浏览器最多同时打开的标签数；<=0 使用默认 8。
 	MaxPages int `json:"maxPages"`
 
-	// AllowedDomains 非空时只允许这些域及其子域。
+	// AllowedDomains 非空时只允许这些域及其子域（导航层校验，工具与 flow 的 goto 都过它）。
 	AllowedDomains []string `json:"allowedDomains"`
+	// BlockedDomains 里的域一律拒绝：导航层直接报错，浏览器层还会拦掉这些主机的请求。
+	// 用它挡统计 / 广告 / 客服浮窗一类第三方噪声，networkidle 会更早到、快照也更干净。
+	// 浏览器级策略是精确主机匹配，这里会自动展开成「域 + *.域」覆盖子域；
+	// 单标签主机（如 localhost）浏览器不认，只在导航层生效。
+	BlockedDomains []string `json:"blockedDomains"`
+	// EnforceAllowedDomains 把 allowedDomains 也下发到浏览器上下文，变成网络级白名单。
+	// 默认 false：实测网络级策略会连带拦掉非白名单主机上的 CSS/JS/图片，
+	// 依赖第三方 CDN 的站点会直接变样。只在“只允许访问某几个站”的场景打开。
+	EnforceAllowedDomains bool `json:"enforceAllowedDomains"`
 	// AllowPrivateNetworks 默认 false：拒绝 localhost / 私网 IP / .local。
 	AllowPrivateNetworks bool `json:"allowPrivateNetworks"`
 
 	// DOMSettleTimeout 是 Stagehand 等待 DOM 稳定的时间。
 	DOMSettleTimeout Duration `json:"domSettleTimeout"`
+	// SelfHeal 打开后，回放的选择器失效时 Stagehand 会重新推理一次再重试。默认 true。
+	SelfHeal *bool `json:"selfHeal"`
+	// ExtractIframes 控制抽取快照是否遍历 iframe。默认 false：iframe 遍历很慢，也常带来噪声。
+	ExtractIframes *bool `json:"extractIframes"`
 	// ActTimeout 是单次 browser_act 的默认预算。
 	ActTimeout Duration `json:"actTimeout"`
 	// MaxExtractChars 限制送入抽取模型的空间树文本长度；<=0 使用默认 200000。
@@ -129,6 +146,22 @@ func (c Config) FeedScreenshots() bool {
 	return *c.ScreenshotToModel
 }
 
+// SelfHealEnabled 返回是否允许 Stagehand 在回放失败时重新推理，默认 true。
+func (c Config) SelfHealEnabled() bool {
+	if c.SelfHeal == nil {
+		return true
+	}
+	return *c.SelfHeal
+}
+
+// ExtractIframesEnabled 返回抽取快照是否遍历 iframe，默认 false。
+func (c Config) ExtractIframesEnabled() bool {
+	if c.ExtractIframes == nil {
+		return false
+	}
+	return *c.ExtractIframes
+}
+
 // LoadConfig 读取并校验配置文件。文件允许 // 与 /* */ 注释(和 subagent.json 一致)。
 func LoadConfig(path string) (Config, error) {
 	raw, err := readFileNoBOM(path)
@@ -154,6 +187,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.FlowTimeout <= 0 {
 		c.FlowTimeout = Duration(10 * time.Minute)
+	}
+	if c.FlowExtractCacheTTL <= 0 {
+		c.FlowExtractCacheTTL = Duration(24 * time.Hour)
 	}
 	if c.IdleTimeout <= 0 {
 		c.IdleTimeout = Duration(15 * time.Minute)

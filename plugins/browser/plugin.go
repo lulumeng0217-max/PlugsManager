@@ -22,11 +22,11 @@ import (
 	"strings"
 	"sync"
 
-	"goagent/agent"
-	"goagent/llm"
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/proto/pluginv1"
-	"goagent/plugins/sdk"
+	"gitee.com/meng-cl/goagent/agent"
+	"gitee.com/meng-cl/goagent/llm"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"gitee.com/meng-cl/goagent/plugins/proto/pluginv1"
+	"gitee.com/meng-cl/goagent/plugins/sdk"
 )
 
 // instructions 是给模型看的 browser 工具使用说明(原宿主 tool_guidance.md 的 Browsers 段)。

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 var closeSchema = json.RawMessage(`{

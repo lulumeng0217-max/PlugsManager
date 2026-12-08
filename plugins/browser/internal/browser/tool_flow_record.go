@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 var flowRecordSchema = json.RawMessage(`{
@@ -36,8 +38,10 @@ func (*FlowRecordTool) Name() string { return "browser_flow_record" }
 
 func (*FlowRecordTool) Description() string {
 	return "把当前（或指定）会话里已经跑通的浏览器操作录成 flow 文件，省去手写步骤。" +
-		"带 selector 的 browser_act 按 selector 录；只有自然语言指令的 act 录成 fallback（首次回放要模型补选择器，会花 token）；" +
-		"失败的调用跳过。flow 写到配置的 flows 目录（通常在工作区之外），返回里给绝对路径，用 read_file 直接读该路径检查。" +
+		"录制范围：open（含 back/forward/reload）、带 selector 的 act（只有自然语言指令的 act 录成 fallback.act）、" +
+		"extract（带 schema/within/ignore/visual）、wait、upload、viewport、screenshot。" +
+		"失败的调用、坐标拖拽、多标签操作会跳过并在结果里说明原因；引用的 %变量% 以空值写进 flow.vars，回放时用 vars 传真实值。" +
+		"flow 写到配置的 flows 目录（通常在工作区之外），返回里给绝对路径，用 read_file 直接读该路径检查。" +
 		"生成后先用 dry_run 校验，再正式跑。"
 }
 
@@ -89,7 +93,8 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 		msgs = msgs[len(msgs)-in.Limit:]
 	}
 
-	f, skipped := BuildFlowFromMessages(msgs, name, in.Slot)
+	rec := BuildFlowFromMessages(msgs, name, in.Slot)
+	f := rec.Flow
 	if len(f.Steps) == 0 {
 		return agent.FailCode(agent.CodeInvalidArgs,
 			"browser_flow_record: 这段会话里没有可录制的动作（需要带 selector 的 browser_act 或 browser_extract）"), nil
@@ -116,11 +121,16 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 
 	fallback := countFallbackSteps(f.Steps)
 	content := fmt.Sprintf("已录制 flow %s：%d 步 → %s", name, len(f.Steps), path)
-	if skipped > 0 {
-		content += fmt.Sprintf("（跳过 %d 条失败或无法确定性重放的 act）", skipped)
-	}
 	if fallback > 0 {
 		content += fmt.Sprintf("；其中 %d 步只有自然语言指令，首次回放要模型补选择器（会花 token）", fallback)
+	}
+	if len(rec.Variables) > 0 {
+		content += fmt.Sprintf("\n这些变量回放时用 vars 传值（flow 里留空，避免把密码写进文件）：%s",
+			strings.Join(rec.Variables, ", "))
+	}
+	if len(rec.Skipped) > 0 {
+		content += fmt.Sprintf("\n跳过的调用（%d）：\n- %s",
+			len(rec.Skipped), strings.Join(capList(rec.Skipped, 8), "\n- "))
 	}
 	if len(f.Steps) > 20 {
 		content += "\n步骤较多（可能把探索期的动作也录进来了）：用 limit 只录最近 N 条消息，或删掉与目标流程无关的步骤。"
@@ -131,7 +141,8 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 		Content: content,
 		Data: mustJSON(map[string]any{
 			"flow": name, "path": path, "steps": len(f.Steps),
-			"skipped": skipped, "fallbackSteps": fallback,
+			"skipped": len(rec.Skipped), "skippedReasons": rec.Skipped,
+			"variables": rec.Variables, "fallbackSteps": fallback,
 			"insideWorkspace": insideDir(scope.WorkspaceDir, path),
 		}),
 	}, nil
@@ -187,15 +198,35 @@ func insideDir(dir, path string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
-// buildFlowFromMessages 把消息里的工具调用/结果压成 flow 骨架。
+// FlowRecord 是一次录制的结果。
+type FlowRecord struct {
+	Flow *Flow
+	// Skipped 记录被丢弃的调用及原因：静默丢步骤是录制的头号坑，
+	// 用户看到"回放少了一步"时应该能在这里直接得到答案。
+	Skipped []string
+	// Variables 是录制里出现、需要回放时用 vars 传值的变量名。
+	Variables []string
+}
+
+// BuildFlowFromMessages 把消息里的工具调用/结果压成 flow 骨架。
+//
+// 原则：能确定性重放的都录；录不了的要说明原因，不许静默丢。
 // 带 selector 的 act 记 selector；只有自然语言 instruction 的 act 记成 fallback.act，
-// 第一次执行时由动作模型补上真实选择器（写进 lock）。失败的工具调用一律跳过。
-func BuildFlowFromMessages(msgs []agent.Message, name string, slot int) (*Flow, int) {
+// 第一次执行时由动作模型补上真实选择器（写进 lock）。
+func BuildFlowFromMessages(msgs []agent.Message, name string, slot int) FlowRecord {
 	f := &Flow{Version: 1, Name: name, Slot: slot}
-	skipped := 0
+	rec := FlowRecord{Flow: f}
 	started := false
 	idx := 0
 	failed := failedToolCalls(msgs)
+
+	skip := func(format string, args ...any) {
+		rec.Skipped = append(rec.Skipped, fmt.Sprintf(format, args...))
+	}
+	next := func() string {
+		idx++
+		return fmt.Sprintf("s%d", idx)
+	}
 
 	for i, m := range msgs {
 		if strings.TrimSpace(m.ToolName) == "" {
@@ -204,8 +235,22 @@ func BuildFlowFromMessages(msgs []agent.Message, name string, slot int) (*Flow, 
 		args := parseToolArgs(m.Arguments)
 		switch m.ToolName {
 		case "browser_open":
+			if failed[i] {
+				skip("browser_open 失败，已跳过")
+				continue
+			}
+			if nav := strings.ToLower(stringArg(args["navigation"])); nav != "" {
+				switch nav {
+				case "back", "forward", "reload":
+					f.Steps = append(f.Steps, FlowStep{ID: next(), Do: "goto", Navigation: nav})
+				default:
+					skip("browser_open(navigation=%s) 无法录制", nav)
+				}
+				continue
+			}
 			rawURL := stringArg(args["url"])
-			if rawURL == "" || failed[i] {
+			if rawURL == "" {
+				skip("browser_open 没有 url，已跳过")
 				continue
 			}
 			if !started {
@@ -213,26 +258,29 @@ func BuildFlowFromMessages(msgs []agent.Message, name string, slot int) (*Flow, 
 				started = true
 				continue
 			}
-			idx++
 			f.Steps = append(f.Steps, FlowStep{
-				ID: fmt.Sprintf("s%d", idx), Do: "goto", URL: rawURL, Checkpoint: true,
+				ID: next(), Do: "goto", URL: rawURL, Checkpoint: true,
 			})
 
 		case "browser_act":
 			if failed[i] {
-				skipped++
+				skip("browser_act 失败，已跳过：%s",
+					truncateRunes(firstNonEmpty(stringArg(args["instruction"]), stringArg(args["selector"])), 60))
 				continue
 			}
 			selector := stringArg(args["selector"])
 			instr := stringArg(args["instruction"])
 			if selector == "" && instr == "" {
-				skipped++
+				skip("browser_act 既没有 selector 也没有 instruction，已跳过")
 				continue
 			}
+			within := stringArg(args["within"])
+			ignore := stringArgs(args["ignore"])
 			// 优先用 Stagehand 实际执行的动作（结果里的 actions）：模型只写了
 			// 「把 Title 改成 X」时，参数里没有 method，但实际动作是 fill + 值。
 			if selector == "" {
 				if steps := stepsFromActions(actResultActions(msgs, i), instr, &idx); len(steps) > 0 {
+					applyStepScope(steps, within, ignore)
 					f.Steps = append(f.Steps, steps...)
 					continue
 				}
@@ -241,35 +289,234 @@ func BuildFlowFromMessages(msgs []agent.Message, name string, slot int) (*Flow, 
 			if method := strings.ToLower(stringArg(args["method"])); method != "" {
 				do = recordMethod(method)
 				if do == "" {
-					skipped++
+					skip("browser_act(method=%s) 无法录制", method)
 					continue
 				}
 			}
-			idx++
-			st := FlowStep{ID: fmt.Sprintf("s%d", idx), Do: do, Selector: selector}
+			st := FlowStep{Do: do, Selector: NormalizeSelector(selector), Within: within, Ignore: ignore}
 			switch do {
 			case "fill", "type":
-				if v := firstStringArg(args["arguments"]); v != "" {
-					st.Value = v
-				}
+				st.Value = firstStringArg(args["arguments"])
 			case "select":
 				st.Values = stringArgs(args["arguments"])
+			case "drag":
+				// 落点是 selector 才可确定性重放；坐标落点依赖当时的视口，录了也会拖偏。
+				argList := stringArgs(args["arguments"])
+				switch {
+				case len(argList) == 0:
+					skip("browser_act(drag) 没有落点，已跳过")
+					continue
+				case len(argList) >= 2 && isNumber(argList[0]) && isNumber(argList[1]):
+					skip("browser_act(drag) 用的是坐标落点，无法确定性重放，已跳过")
+					continue
+				}
+				st.To = argList[0]
 			}
 			if instr != "" {
 				st.Fallback = &FlowFallback{Act: instr}
 			}
+			st.ID = next()
 			f.Steps = append(f.Steps, st)
 
 		case "browser_extract":
-			instr := stringArg(args["instruction"])
-			if instr == "" || failed[i] {
+			if failed[i] {
+				skip("browser_extract 失败，已跳过")
 				continue
 			}
-			idx++
-			f.Steps = append(f.Steps, FlowStep{ID: fmt.Sprintf("s%d", idx), Do: "extract", Instruction: instr})
+			instr := stringArg(args["instruction"])
+			if instr == "" {
+				skip("browser_extract 没有 instruction，已跳过")
+				continue
+			}
+			// schema / 作用域 / 视觉开关都要带上：丢了 schema 回放出来的结构就不一样，
+			// 丢了 within 则每次都要把整页塞给模型。
+			f.Steps = append(f.Steps, FlowStep{
+				ID:          next(),
+				Do:          "extract",
+				Instruction: instr,
+				Schema:      buildExtractSchema(rawArg(args["fields"])),
+				Within:      stringArg(args["within"]),
+				Ignore:      stringArgs(args["ignore"]),
+				Visual:      boolArg(args["visual"]),
+			})
+
+		case "browser_wait":
+			if failed[i] {
+				skip("browser_wait 失败，已跳过")
+				continue
+			}
+			mode := strings.ToLower(stringArg(args["mode"]))
+			st := FlowStep{TimeoutMS: intArg(args["timeout_ms"])}
+			switch mode {
+			case "selector":
+				sel := stringArg(args["selector"])
+				if sel == "" {
+					skip("browser_wait(selector) 没有 selector，已跳过")
+					continue
+				}
+				st.Do, st.Selector, st.State = "waitfor", sel, stringArg(args["state"])
+			case "load":
+				st.Do = "wait"
+				st.State = firstNonEmpty(stringArg(args["load_state"]), "networkidle")
+			case "function":
+				expr := stringArg(args["expression"])
+				if expr == "" {
+					skip("browser_wait(function) 没有 expression，已跳过")
+					continue
+				}
+				st.Do, st.Expression = "wait", expr
+			default:
+				skip("browser_wait(mode=%s) 无法录制", mode)
+				continue
+			}
+			st.ID = next()
+			f.Steps = append(f.Steps, st)
+
+		case "browser_upload":
+			if failed[i] {
+				skip("browser_upload 失败，已跳过")
+				continue
+			}
+			sel, paths := stringArg(args["selector"]), stringArgs(args["paths"])
+			if sel == "" || len(paths) == 0 {
+				skip("browser_upload 缺少 selector 或 paths，已跳过")
+				continue
+			}
+			f.Steps = append(f.Steps, FlowStep{ID: next(), Do: "upload", Selector: sel, Values: paths})
+
+		case "browser_screenshot":
+			if failed[i] {
+				skip("browser_screenshot 失败，已跳过")
+				continue
+			}
+			format := strings.ToLower(stringArg(args["format"]))
+			switch format {
+			case "":
+				format = "png"
+			case "png", "pdf":
+			default:
+				skip("browser_screenshot(format=%s) 无法录制", format)
+				continue
+			}
+			f.Steps = append(f.Steps, FlowStep{
+				ID: next(), Do: "screenshot", FullPage: boolArgPtr(args["full_page"]), Format: format,
+			})
+
+		case "browser_viewport":
+			if failed[i] {
+				skip("browser_viewport 失败，已跳过")
+				continue
+			}
+			width, height := intArg(args["width"]), intArg(args["height"])
+			if width < 200 || width > 4096 || height < 200 || height > 4096 {
+				skip("browser_viewport(%dx%d) 尺寸不合法，已跳过", width, height)
+				continue
+			}
+			f.Steps = append(f.Steps, FlowStep{ID: next(), Do: "viewport", Width: width, Height: height})
+
+		case "browser_tabs":
+			if op := strings.ToLower(stringArg(args["operation"])); op != "" && op != "list" {
+				skip("browser_tabs(%s)：flow 只在一个标签页里跑，多标签操作不录制", op)
+			}
+
+		case "browser_flow", "browser_flow_batch":
+			skip("%s：flow 里不能再嵌套跑 flow", m.ToolName)
 		}
 	}
-	return f, skipped
+
+	rec.Variables = fillVariablePlaceholders(f)
+	return rec
+}
+
+// applyStepScope 把一次 act 的作用域贴到它派生的每个动作上。
+func applyStepScope(steps []FlowStep, within string, ignore []string) {
+	for i := range steps {
+		steps[i].Within = within
+		steps[i].Ignore = ignore
+	}
+}
+
+// fillVariablePlaceholders 把录制里出现的 %name% 收进 flow.vars（值留空）。
+//
+// 两个目的：ValidateFlow 能通过；回放时用 vars 传真实值，而密码这类敏感值
+// 不会写进 flow 文件。foreach 里的 %item.xxx% 由循环绑定，不收。
+func fillVariablePlaceholders(f *Flow) []string {
+	names := map[string]bool{}
+	var walk func(steps []FlowStep)
+	walk = func(steps []FlowStep) {
+		for i := range steps {
+			st := &steps[i]
+			fields := []string{st.Value, st.URL, st.Key, st.To, st.Instruction, fallbackAct(*st)}
+			fields = append(fields, st.Values...)
+			for _, field := range fields {
+				for _, ref := range varRefs(field) {
+					if strings.Contains(ref, ".") {
+						continue
+					}
+					names[ref] = true
+				}
+			}
+			if st.Foreach != nil {
+				walk(st.Foreach.Steps)
+			}
+		}
+	}
+	walk(f.Steps)
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	for name := range names {
+		out = append(out, name)
+		if f.Vars == nil {
+			f.Vars = map[string]string{}
+		}
+		if _, ok := f.Vars[name]; !ok {
+			f.Vars[name] = ""
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func rawArg(v any) json.RawMessage {
+	if v == nil {
+		return nil
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func boolArg(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+// boolArgPtr 区分「没传」和「传了 false」：screenshot 的 full_page 默认 true，
+// 只有显式 false 才改成视口截图。
+func boolArgPtr(v any) *bool {
+	b, ok := v.(bool)
+	if !ok {
+		return nil
+	}
+	return &b
+}
+
+func isNumber(s string) bool {
+	_, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	return err == nil
+}
+
+// capList 只列前 n 条，其余收成一句话，避免几十条跳过原因淹掉工具结果。
+func capList(items []string, n int) []string {
+	if len(items) <= n {
+		return items
+	}
+	out := append([]string(nil), items[:n]...)
+	return append(out, fmt.Sprintf("…另外 %d 条", len(items)-n))
 }
 
 // failedToolCalls 按「调用 → 紧随其后的 tool_result」配对，标出失败的调用下标。
@@ -300,9 +547,17 @@ func recordMethod(method string) string {
 		return "dblclick"
 	case "selectoption", "select_option":
 		return "select"
+	case "drag", "dragto", "draganddrop", "drag_and_drop":
+		return "drag"
 	default:
 		return ""
 	}
+}
+
+// intArg 读 JSON 数字参数（json.Unmarshal 到 any 后是 float64）。
+func intArg(v any) int {
+	f, _ := v.(float64)
+	return int(f)
 }
 
 func parseToolArgs(raw string) map[string]any {
@@ -338,7 +593,6 @@ func firstStringArg(v any) string {
 	}
 	return ""
 }
-
 
 // actResultActions 取 msgs[i] 这次 browser_act 的结果里 Stagehand 实际执行的动作。
 //

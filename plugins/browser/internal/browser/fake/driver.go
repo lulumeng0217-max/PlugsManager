@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"goagent/plugins/external/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
 )
 
 // Options 定制假页面的返回值。
@@ -46,6 +47,14 @@ type Driver struct {
 	launches []browser.LaunchConfig
 	// lastScope 是最近一次 Act / Observe 收到的作用域，用来断言 within/ignore 传到了驱动。
 	lastScope browser.Scope
+	// policy 记录 SetDomainPolicy 收到的域名策略（网络级）。
+	policyAllowed []string
+	policyBlocked []string
+	// viewport 记录最近一次 SetViewport 的尺寸。
+	viewport [2]int
+	// navs / waits 记录导航与等待调用，供 flow 步骤断言。
+	navs  []string
+	waits []string
 }
 
 var _ browser.Driver = (*Driver)(nil)
@@ -235,6 +244,7 @@ func (p *page) Goto(_ context.Context, rawURL string) error {
 	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
 		p.title = u.Hostname()
 	}
+	p.driver.recordNav("goto")
 	return nil
 }
 
@@ -405,17 +415,100 @@ func (p *page) PDF(context.Context, browser.PDFOptions) ([]byte, error) {
 	return []byte("fake-pdf"), nil
 }
 
-func (p *page) Reload(context.Context) error    { return nil }
-func (p *page) GoBack(context.Context) error    { return nil }
-func (p *page) GoForward(context.Context) error { return nil }
+func (p *page) Reload(context.Context) error    { p.driver.recordNav("reload"); return nil }
+func (p *page) GoBack(context.Context) error    { p.driver.recordNav("back"); return nil }
+func (p *page) GoForward(context.Context) error { p.driver.recordNav("forward"); return nil }
 
-func (p *page) WaitForLoad(context.Context, string, time.Duration) error { return nil }
+func (p *page) WaitForLoad(_ context.Context, state string, _ time.Duration) error {
+	p.driver.recordWait("load:" + state)
+	return nil
+}
 
-func (p *page) WaitForFunction(context.Context, string, time.Duration) error { return nil }
+func (p *page) WaitForFunction(_ context.Context, expression string, _ time.Duration) error {
+	p.driver.recordWait("func:" + expression)
+	return nil
+}
+
+func (d *Driver) recordNav(kind string) {
+	d.mu.Lock()
+	d.navs = append(d.navs, kind)
+	d.mu.Unlock()
+}
+
+func (d *Driver) recordWait(kind string) {
+	d.mu.Lock()
+	d.waits = append(d.waits, kind)
+	d.mu.Unlock()
+}
+
+// Navigations 返回 Goto / Reload / GoBack / GoForward 的调用序列。
+func (d *Driver) Navigations() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.navs...)
+}
+
+// Waits 返回 WaitForLoad / WaitForFunction 的调用序列（形如 load:networkidle）。
+func (d *Driver) Waits() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.waits...)
+}
 
 // SetFiles 记录一次上传动作，参数就是文件路径。
 func (p *page) SetFiles(ctx context.Context, selector string, paths []string, _ time.Duration) error {
 	return p.Exec(ctx, browser.ObserveAction{Selector: selector, Method: "upload", Arguments: paths})
+}
+
+// Drag 记录一次拖拽：目标选择器放 arguments[0]，坐标落点放两个数字。
+func (p *page) Drag(ctx context.Context, req browser.DragRequest) error {
+	args := make([]string, 0, 2)
+	switch {
+	case req.To != "":
+		args = append(args, req.To)
+	case req.ToPoint != nil:
+		args = append(args,
+			strconv.FormatFloat(req.ToPoint.X, 'f', -1, 64),
+			strconv.FormatFloat(req.ToPoint.Y, 'f', -1, 64),
+		)
+	}
+	return p.Exec(ctx, browser.ObserveAction{Selector: req.From, Method: "drag", Arguments: args})
+}
+
+// SetViewport 记录最近一次视口设置。
+func (p *page) SetViewport(_ context.Context, width, height int, _ float64) error {
+	p.driver.mu.Lock()
+	p.driver.viewport = [2]int{width, height}
+	p.driver.mu.Unlock()
+	return nil
+}
+
+// SetDomainPolicy 记录 Manager 下发的网络级域名策略。
+func (r *runtime) SetDomainPolicy(_ context.Context, allowed, blocked []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.err(); err != nil {
+		return err
+	}
+	r.driver.mu.Lock()
+	r.driver.policyAllowed = append([]string(nil), allowed...)
+	r.driver.policyBlocked = append([]string(nil), blocked...)
+	r.driver.mu.Unlock()
+	return nil
+}
+
+// DomainPolicy 返回最近一次下发的域名策略。
+func (d *Driver) DomainPolicy() (allowed, blocked []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.policyAllowed...), append([]string(nil), d.policyBlocked...)
+}
+
+// Viewport 返回最近一次 SetViewport 的尺寸；没设置过是 {0,0}。
+func (d *Driver) Viewport() (width, height int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.viewport[0], d.viewport[1]
 }
 
 // LastScope 返回最近一次 Act / Observe / Extract 收到的作用域。

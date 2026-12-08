@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"goagent/agent"
-	"goagent/core/statedir"
-	"goagent/llm"
-	"goagent/llm/provider"
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/fake"
+	"gitee.com/meng-cl/goagent/agent"
+	"gitee.com/meng-cl/goagent/core/statedir"
+	"gitee.com/meng-cl/goagent/llm"
+	"gitee.com/meng-cl/goagent/llm/provider"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/fake"
 )
 
 func testScope() agent.RequestScope {
@@ -32,7 +32,7 @@ func newManager(t *testing.T, cfg browser.Config) *browser.Manager {
 	return mgr
 }
 
-func TestRegisterAddsEightTools(t *testing.T) {
+func TestRegisterAddsBrowserTools(t *testing.T) {
 	mgr := newManager(t, browser.Config{})
 	registry := agent.NewRegistry()
 	if err := mgr.Register(registry); err != nil {
@@ -42,6 +42,7 @@ func TestRegisterAddsEightTools(t *testing.T) {
 		"browser_act", "browser_close", "browser_extract", "browser_flow",
 		"browser_flow_batch", "browser_flow_record", "browser_observe",
 		"browser_open", "browser_screenshot", "browser_tabs",
+		"browser_upload", "browser_viewport", "browser_wait",
 	}
 	tools := registry.List()
 	if len(tools) != len(want) {

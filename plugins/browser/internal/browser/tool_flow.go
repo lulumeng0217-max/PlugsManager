@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 // ErrFlowInvalid 表示 flow 本身有问题（找不到 / 解析失败 / 校验不过），
@@ -24,6 +24,7 @@ var flowSchema = json.RawMessage(`{
     "slot":     {"type": "integer", "minimum": 1, "description": "在哪个浏览器槽位执行；省略时用 flow 里的 slot，再省略用当前槽位"},
     "vars":     {"type": "object", "additionalProperties": {"type": "string"}, "description": "覆盖 flow 里 vars 的实参"},
     "dry_run":  {"type": "boolean", "description": "只校验 schema / 变量 / selector 是否存在，不点击不输入"},
+    "refresh":  {"type": "boolean", "description": "true 时忽略 extract 缓存重新抽取（默认 24h 内命中缓存，省 token）"},
     "keep_tab": {"type": "boolean", "description": "true 时保留 flow 的标签页，默认跑完关闭"}
   },
   "required": ["flow"],
@@ -36,6 +37,7 @@ type FlowRunRequest struct {
 	Slot    int               `json:"slot,omitempty"`
 	Vars    map[string]string `json:"vars,omitempty"`
 	DryRun  bool              `json:"dry_run,omitempty"`
+	Refresh bool              `json:"refresh,omitempty"`
 	KeepTab bool              `json:"keep_tab,omitempty"`
 }
 
@@ -53,7 +55,9 @@ type FlowRunOutcome struct {
 	Unverified  int         `json:"unverified,omitempty"`
 	Result      *FlowResult `json:"result,omitempty"`
 	Screenshots [][]byte    `json:"-"`
-	Content     string      `json:"-"`
+	// PDFs 是 screenshot(format=pdf) 导出的文件，工具层转成文件附件。
+	PDFs    [][]byte `json:"-"`
+	Content string   `json:"-"`
 }
 
 // FlowTool 执行固化后的浏览器流程：selector 优先、act 兜底，不弹确认。
@@ -93,11 +97,17 @@ func (t *FlowTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolRes
 		return toolError("browser_flow", err)
 	}
 
-	attachments := make([]agent.ToolAttachment, 0, len(out.Screenshots))
+	attachments := make([]agent.ToolAttachment, 0, len(out.Screenshots)+len(out.PDFs))
 	for i, shot := range out.Screenshots {
 		attachments = append(attachments, agent.ToolAttachment{
 			Kind: "image", Name: fmt.Sprintf("flow-%s-%d.png", out.Flow, i),
 			MIMEType: "image/png", Data: shot,
+		})
+	}
+	for i, doc := range out.PDFs {
+		attachments = append(attachments, agent.ToolAttachment{
+			Kind: "file", Name: fmt.Sprintf("flow-%s-%d.pdf", out.Flow, i),
+			MIMEType: "application/pdf", Data: doc,
 		})
 	}
 	data := map[string]any{
@@ -197,7 +207,17 @@ func (m *Manager) RunFlow(ctx context.Context, req FlowRunRequest) (*FlowRunOutc
 		return out, nil
 	}
 
-	opts := FlowRunOptions{Vars: vars, Lock: lock, ExtractCache: cache, CheckURL: m.policyCheck}
+	opts := FlowRunOptions{
+		Vars:            vars,
+		Lock:            lock,
+		ExtractCache:    cache,
+		ExtractCacheTTL: m.cfg.FlowExtractCacheTTL.D(),
+		Refresh:         req.Refresh,
+		CheckURL:        m.policyCheck,
+		ResolveFiles: func(paths []string) ([]string, error) {
+			return resolveUploadPaths(paths, scope.WorkspaceDir)
+		},
+	}
 	started := time.Now()
 	res := RunFlow(ctx, h.Page(), &f, 0, nil, opts)
 
@@ -219,6 +239,7 @@ func (m *Manager) RunFlow(ctx context.Context, req FlowRunRequest) (*FlowRunOutc
 	if err := SaveLock(lockPath, lock); err != nil {
 		m.logger.Warn("保存 flow lock 失败", "flow", f.Name, "err", err)
 	}
+	cache.prune(time.Now(), m.cfg.FlowExtractCacheTTL.D())
 	saveExtractCache(cachePath, cache)
 
 	rec := flowRunRecord{
@@ -233,6 +254,7 @@ func (m *Manager) RunFlow(ctx context.Context, req FlowRunRequest) (*FlowRunOutc
 	out.OK = res.OK
 	out.Result = res
 	out.Screenshots = res.Screenshots
+	out.PDFs = res.Files
 	out.Content = flowResultContent(&f, slot, res)
 	return out, nil
 }
@@ -307,7 +329,7 @@ func flowErrorCode(res *FlowResult) agent.Code {
 }
 
 func saveExtractCache(path string, cache *flowExtractCache) {
-	if cache == nil || len(cache.Entries) == 0 {
+	if cache == nil {
 		return
 	}
 	raw, err := json.MarshalIndent(cache, "", "  ")
@@ -354,11 +376,21 @@ func dryRunFlow(ctx context.Context, page Page, f *Flow, vars map[string]string,
 		for _, st := range steps {
 			do := strings.ToLower(strings.TrimSpace(st.Do))
 			if do == "goto" {
-				if err := navigate(st.URL); err != nil {
-					return fmt.Errorf("step %s: %w", st.ID, err)
+				switch strings.ToLower(strings.TrimSpace(st.Navigation)) {
+				case "reload":
+					// 刷新后仍是同一页，选择器还能继续校验。
+				case "", "goto":
+					if err := navigate(st.URL); err != nil {
+						return fmt.Errorf("step %s: %w", st.ID, err)
+					}
+					active = true
+					continue
+				default:
+					// back/forward 之后是哪个页面无法预测，后续选择器不再可验。
+					active = false
+					unverified = append(unverified, st.ID)
+					continue
 				}
-				active = true
-				continue
 			}
 			if !active {
 				unverified = append(unverified, st.ID)
@@ -395,7 +427,7 @@ func dryRunFlow(ctx context.Context, page Page, f *Flow, vars map[string]string,
 			}
 			// 这一步执行完页面就可能变了（也可能要等 LLM 现找元素），后续选择器不再可验。
 			switch do {
-			case "click", "dblclick", "hover", "fill", "type", "select", "press":
+			case "click", "dblclick", "hover", "fill", "type", "select", "press", "drag", "upload":
 				active = false
 			default:
 				if hasFallbackAct(&st) {

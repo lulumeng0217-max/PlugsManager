@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/stagehand"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/stagehand"
 )
 
 // TestLaunchRejectsRelativeUserDataDir 保证相对 profile 路径在启动 Chrome 前就报错。

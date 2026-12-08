@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"goagent/agent"
-	"goagent/llm"
+	"gitee.com/meng-cl/goagent/agent"
+	"gitee.com/meng-cl/goagent/llm"
 )
 
 // recorder 记录经本插件执行的 browser 调用,按会话分开,只保留最近 max 条。

@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"goagent/agent"
-	"goagent/llm"
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/fake"
+	"gitee.com/meng-cl/goagent/agent"
+	"gitee.com/meng-cl/goagent/llm"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/fake"
 )
 
 func writeFlowFile(t *testing.T, dir, name, body string) {
@@ -319,6 +319,105 @@ func TestFlowExtractUsesCache(t *testing.T) {
 	}
 	if got := stepByID(t, second, "read").Via; got != "cache" {
 		t.Fatalf("第二次 extract 应命中缓存: %q", got)
+	}
+
+	// refresh 必须绕过缓存：日报类流程靠它拿新数据。
+	third := runFlow(t, ctx, tool, `{"flow":"cache","refresh":true}`)
+	if !third.OK || !third.Result.OK {
+		t.Fatalf("refresh run: %+v", third)
+	}
+	if got := stepByID(t, third, "read").Via; got != "extract" {
+		t.Fatalf("refresh 应绕过缓存: %q", got)
+	}
+}
+
+// wait / goto(navigation) / upload 步骤要真的落到驱动上。
+func TestFlowWaitNavigationAndUploadSteps(t *testing.T) {
+	dir := t.TempDir()
+	workspace := t.TempDir()
+	cover := filepath.Join(workspace, "cover.png")
+	if err := os.WriteFile(cover, []byte("png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeFlowFile(t, dir, "media", `{
+  "version": 1,
+  "name": "media",
+  "start": "https://example.com/",
+  "steps": [
+    {"id": "reload", "do": "goto", "navigation": "reload"},
+    {"id": "idle", "do": "wait", "state": "networkidle"},
+    {"id": "ready", "do": "wait", "expression": "window.ready === true"},
+    {"id": "up", "do": "upload", "selector": "input[type=file]", "values": ["%cover%"]}
+  ]
+}`)
+	driver := fake.New()
+	_, tool := newFlowManager(t, dir, driver)
+	ctx := agent.WithScope(context.Background(), agent.RequestScope{
+		UserID: "user-1", SessionID: "session-flow", TaskID: "task-flow", WorkspaceDir: workspace,
+	})
+	reqRaw, err := json.Marshal(map[string]any{"flow": "media", "vars": map[string]string{"cover": cover}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := runFlow(t, ctx, tool, string(reqRaw))
+	if !payload.OK || !payload.Result.OK {
+		t.Fatalf("run: %+v", payload)
+	}
+
+	reloaded := false
+	for _, nav := range driver.Navigations() {
+		if nav == "reload" {
+			reloaded = true
+		}
+	}
+	if !reloaded {
+		t.Fatalf("navigation 步没有刷新页面: %v", driver.Navigations())
+	}
+	waits := driver.Waits()
+	if len(waits) != 2 || waits[0] != "load:networkidle" || waits[1] != "func:window.ready === true" {
+		t.Fatalf("waits = %v", waits)
+	}
+	got := driver.Executed()
+	if len(got) != 1 || got[0].Method != "upload" {
+		t.Fatalf("executed = %+v", got)
+	}
+	if len(got[0].Arguments) != 1 || got[0].Arguments[0] != cover {
+		t.Fatalf("upload path = %v, want %s", got[0].Arguments, cover)
+	}
+}
+
+// upload 步骤同样只能读工作区内的文件：flow 文件不能变成读任意本地文件的口子。
+func TestFlowUploadRejectsOutsideWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	workspace := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeFlowFile(t, dir, "up", `{
+  "version": 1,
+  "name": "up",
+  "start": "https://example.com/",
+  "steps": [{"id": "up", "do": "upload", "selector": "input[type=file]", "values": ["%file%"]}]
+}`)
+	driver := fake.New()
+	_, tool := newFlowManager(t, dir, driver)
+	ctx := agent.WithScope(context.Background(), agent.RequestScope{
+		UserID: "user-1", SessionID: "session-flow", TaskID: "task-flow", WorkspaceDir: workspace,
+	})
+	reqRaw, err := json.Marshal(map[string]any{"flow": "up", "vars": map[string]string{"file": outside}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := runFlow(t, ctx, tool, string(reqRaw))
+	if payload.OK || payload.Result.OK {
+		t.Fatalf("工作区外的文件不该上传成功: %+v", payload)
+	}
+	if !strings.Contains(payload.Result.Error, "工作区") {
+		t.Fatalf("错误信息应说明工作区限制: %q", payload.Result.Error)
+	}
+	if got := driver.Executed(); len(got) != 0 {
+		t.Fatalf("不该发生上传: %+v", got)
 	}
 }
 

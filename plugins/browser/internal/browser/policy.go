@@ -11,30 +11,52 @@ import (
 // ErrURLBlocked 表示 URL 被安全策略拒绝；工具层统一映射为 CodeDenied。
 var ErrURLBlocked = errors.New("browser: url blocked")
 
-// Policy 集中处理 URL 白名单 / 私网拦截 / 协议校验。
+// Policy 集中处理 URL 白名单 / 黑名单 / 私网拦截 / 协议校验。
 // 放在工具执行前，避免每个 browser_* 各写一套判断。
 type Policy struct {
 	allowedDomains       []string
+	blockedDomains       []string
 	blockPrivateNetworks bool
 }
 
 // NewPolicy 从配置构造策略。
-func NewPolicy(allowedDomains []string, blockPrivateNetworks bool) *Policy {
-	domains := make([]string, 0, len(allowedDomains))
-	for _, d := range allowedDomains {
-		d = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(d, ".")))
+func NewPolicy(allowedDomains, blockedDomains []string, blockPrivateNetworks bool) *Policy {
+	return &Policy{
+		allowedDomains:       normalizeDomains(allowedDomains),
+		blockedDomains:       normalizeDomains(blockedDomains),
+		blockPrivateNetworks: blockPrivateNetworks,
+	}
+}
+
+// normalizeDomains 统一成小写、去掉前导点与前导 "*." 的域名列表。
+//
+// Policy.Check 的 matchDomain 本身就把“域”理解为“域及其子域”，所以 "*.example.com"
+// 与 "example.com" 在这里是同一个东西，不必区分。
+func normalizeDomains(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, d := range in {
+		d = strings.ToLower(strings.TrimSpace(d))
+		d = strings.TrimPrefix(d, "*.")
+		d = strings.TrimPrefix(d, ".")
 		if d != "" {
-			domains = append(domains, d)
+			out = append(out, d)
 		}
 	}
-	return &Policy{allowedDomains: domains, blockPrivateNetworks: blockPrivateNetworks}
+	return out
 }
+
+// AllowedDomains 返回规范化后的允许域名，供 Manager 下发浏览器级策略。
+func (p *Policy) AllowedDomains() []string { return p.allowedDomains }
+
+// BlockedDomains 返回规范化后的阻断域名。
+func (p *Policy) BlockedDomains() []string { return p.blockedDomains }
 
 // Check 校验一个待导航的 URL。
 //
 // 规则：
 //   - 只允许 http / https；
 //   - allowedDomains 非空时，主机必须等于或属于白名单域；
+//   - blockedDomains 命中时直接拒绝（比让 Chrome 停在错误页更早、更清楚）；
 //   - blockPrivateNetworks 时拒绝 localhost、私网 IP 字面量和 .local。
 //
 // 这里不做 DNS 解析：解析既慢又可能被 DNS rebinding 绕过，
@@ -58,6 +80,9 @@ func (p *Policy) Check(raw string) error {
 	}
 	if len(p.allowedDomains) > 0 && !matchDomain(host, p.allowedDomains) {
 		return fmt.Errorf("%w: %s is not in allowedDomains", ErrURLBlocked, host)
+	}
+	if matchDomain(host, p.blockedDomains) {
+		return fmt.Errorf("%w: %s is in blockedDomains", ErrURLBlocked, host)
 	}
 	if p.blockPrivateNetworks {
 		if isPrivateHost(host) {

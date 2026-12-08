@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -116,6 +117,10 @@ func (l *flowLock) Apply(st FlowStep, fp flowFingerprint) ([]ObserveAction, bool
 	if e.Fingerprint.Host != fp.Host || e.Fingerprint.Path != fp.Path {
 		return nil, false
 	}
+	// 老条目没有 queryKeys：视为未记录，跳过比较（避免升级后 lock 全部失效）。
+	if e.Fingerprint.QueryKeys != "" && e.Fingerprint.QueryKeys != fp.QueryKeys {
+		return nil, false
+	}
 	return e.Actions, true
 }
 
@@ -167,42 +172,72 @@ func (l *flowLock) SortedIDs() []string {
 	return out
 }
 
-// ── extract 结果缓存：键包含 URL + 标题 + instruction + schema ──
+// ── extract 结果缓存：键包含 URL + 标题 + instruction + schema，条目带时间戳按 TTL 淘汰 ──
 
 type flowExtractCache struct {
-	Version int                        `json:"version"`
-	Entries map[string]json.RawMessage `json:"entries"`
+	Version int                         `json:"version"`
+	Entries map[string]flowExtractEntry `json:"entries"`
+}
+
+// flowExtractEntry 是缓存的单条结果。At 用来做时效判断：
+// 没有它，同一份 flow 第二次跑会永远返回第一次的数据（日报类流程尤其危险）。
+type flowExtractEntry struct {
+	At    string          `json:"at"`
+	Value json.RawMessage `json:"value"`
 }
 
 func LoadExtractCache(path string) *flowExtractCache {
-	c := &flowExtractCache{Version: 1, Entries: map[string]json.RawMessage{}}
+	c := &flowExtractCache{Version: 1, Entries: map[string]flowExtractEntry{}}
 	raw, err := readFileNoBOM(path)
 	if err != nil {
 		return c
 	}
 	if err := json.Unmarshal(raw, c); err != nil || c.Entries == nil {
-		return &flowExtractCache{Version: 1, Entries: map[string]json.RawMessage{}}
+		return &flowExtractCache{Version: 1, Entries: map[string]flowExtractEntry{}}
 	}
 	c.Version = 1
 	return c
 }
 
-func (c *flowExtractCache) Get(key string) (json.RawMessage, bool) {
+// Get 取未过期的缓存；ttl<=0 表示不按时间淘汰（只用于测试 / 显式关闭）。
+func (c *flowExtractCache) Get(key string, now time.Time, ttl time.Duration) (json.RawMessage, bool) {
 	if c == nil {
 		return nil, false
 	}
-	v, ok := c.Entries[key]
-	return v, ok
+	e, ok := c.Entries[key]
+	if !ok || len(e.Value) == 0 {
+		return nil, false
+	}
+	if ttl > 0 {
+		at, err := time.Parse(time.RFC3339, e.At)
+		if err != nil || now.Sub(at) > ttl {
+			return nil, false
+		}
+	}
+	return e.Value, true
 }
 
-func (c *flowExtractCache) Set(key string, value json.RawMessage) {
+func (c *flowExtractCache) Set(key string, value json.RawMessage, now time.Time) {
 	if c == nil || len(value) == 0 {
 		return
 	}
 	if c.Entries == nil {
-		c.Entries = map[string]json.RawMessage{}
+		c.Entries = map[string]flowExtractEntry{}
 	}
-	c.Entries[key] = value
+	c.Entries[key] = flowExtractEntry{At: now.UTC().Format(time.RFC3339), Value: value}
+}
+
+// prune 删掉过期条目，避免缓存文件无限长大。
+func (c *flowExtractCache) prune(now time.Time, ttl time.Duration) {
+	if c == nil || ttl <= 0 {
+		return
+	}
+	for k, e := range c.Entries {
+		at, err := time.Parse(time.RFC3339, e.At)
+		if err != nil || now.Sub(at) > ttl {
+			delete(c.Entries, k)
+		}
+	}
 }
 
 func extractCacheKey(rawURL, title, instruction, extra string, schema json.RawMessage) string {
@@ -227,6 +262,11 @@ type flowRunRecord struct {
 
 var flowRunMu sync.Mutex
 
+// flowRunKeepDays 是 runs/ 下保留的天数：一天一个 jsonl，更早的删掉。
+const flowRunKeepDays = 60
+
+var flowRunFilePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}\.jsonl$`)
+
 func appendFlowRun(dir string, rec flowRunRecord) error {
 	if dir == "" {
 		return nil
@@ -246,9 +286,41 @@ func appendFlowRun(dir string, rec flowRunRecord) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(append(raw, '\n'))
-	return err
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	pruneFlowRuns(dir, flowRunKeepDays)
+	return nil
+}
+
+// pruneFlowRuns 只清理 runs/ 下按日期命名的文件，别的文件一律不碰。
+// 失败（没有权限、目录不存在）时静默跳过：它只是历史记录的清理。
+func pruneFlowRuns(dir string, keepDays int) {
+	if keepDays <= 0 {
+		return
+	}
+	runsDir := filepath.Join(dir, "runs")
+	entries, err := os.ReadDir(runsDir)
+	if err != nil {
+		return
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && flowRunFilePattern.MatchString(e.Name()) {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) <= keepDays {
+		return
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	for _, name := range names[keepDays:] {
+		_ = os.Remove(filepath.Join(runsDir, name))
+	}
 }
 
 func flowHash(f *Flow) string {

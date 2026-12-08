@@ -8,8 +8,8 @@ import (
 
 	sh "github.com/browserbase/stagehand/packages/sdk-go/v4"
 
-	"goagent/llm"
-	"goagent/plugins/external/browser/internal/browser"
+	"gitee.com/meng-cl/goagent/llm"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
 )
 
 // wrapGenerate 把 Stagehand 的 LLM 请求翻译成 browser.GenerateRequest，

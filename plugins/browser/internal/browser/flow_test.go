@@ -141,12 +141,12 @@ func TestLockPath(t *testing.T) {
 
 func TestExtractCacheKeyChangesWithInstruction(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object"}`)
-	a := extractCacheKey("https://a/", "t", "抽取标题", schema)
-	b := extractCacheKey("https://a/", "t", "抽取正文", schema)
+	a := extractCacheKey("https://a/", "t", "抽取标题", "", schema)
+	b := extractCacheKey("https://a/", "t", "抽取正文", "", schema)
 	if a == b {
 		t.Fatal("instruction 变化应当换 key")
 	}
-	if a != extractCacheKey("https://a/", "t", "抽取标题", schema) {
+	if a != extractCacheKey("https://a/", "t", "抽取标题", "", schema) {
 		t.Fatal("同输入应当得到同一个 key")
 	}
 }

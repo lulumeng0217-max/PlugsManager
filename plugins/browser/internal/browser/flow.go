@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -35,30 +36,42 @@ type FlowOptions struct {
 }
 
 type FlowStep struct {
-	ID          string          `json:"id"`
-	Do          string          `json:"do"`
-	Selector    string          `json:"selector,omitempty"`
-	Value       string          `json:"value,omitempty"`
-	Values      []string        `json:"values,omitempty"`
-	URL         string          `json:"url,omitempty"`
-	Key         string          `json:"key,omitempty"`
-	Name        string          `json:"name,omitempty"`
-	State       string          `json:"state,omitempty"`
-	Instruction string          `json:"instruction,omitempty"`
+	ID       string `json:"id"`
+	Do       string `json:"do"`
+	Selector string `json:"selector,omitempty"`
+	// To 是 drag 的落点选择器（起点用 selector）；也支持 %var%。
+	To     string   `json:"to,omitempty"`
+	Value  string   `json:"value,omitempty"`
+	Values []string `json:"values,omitempty"`
+	URL    string   `json:"url,omitempty"`
+	// Navigation 让 goto 走历史/刷新（back / forward / reload），此时不需要 url。
+	Navigation string `json:"navigation,omitempty"`
+	Key        string `json:"key,omitempty"`
+	Name       string `json:"name,omitempty"`
+	State      string `json:"state,omitempty"`
+	// Expression 是 wait 步骤轮询的 JS 表达式（与 state 二选一）。
+	Expression string `json:"expression,omitempty"`
+	// FullPage / Format 是 screenshot 步骤的选项（format: png|pdf）。
+	FullPage *bool  `json:"full_page,omitempty"`
+	Format   string `json:"format,omitempty"`
+	// Width / Height 是 viewport 步骤的视口尺寸（CSS 像素）。
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	Instruction string `json:"instruction,omitempty"`
 	// Within / Ignore 限定 fallback.act 与 extract 的推理范围（CSS 或 XPath）。
 	Within     string          `json:"within,omitempty"`
 	Ignore     []string        `json:"ignore,omitempty"`
 	Visual     bool            `json:"visual,omitempty"`
-	Schema      json.RawMessage `json:"schema,omitempty"`
-	Fallback    *FlowFallback   `json:"fallback,omitempty"`
-	Expect      *FlowExpect     `json:"expect,omitempty"`
-	From        string          `json:"from,omitempty"`
-	Path        string          `json:"path,omitempty"`
-	Op          string          `json:"op,omitempty"`
-	OnFail      string          `json:"on_fail,omitempty"`
-	Checkpoint  bool            `json:"checkpoint,omitempty"`
-	TimeoutMS   int             `json:"timeout_ms,omitempty"`
-	Foreach     *FlowLoop       `json:"foreach,omitempty"`
+	Schema     json.RawMessage `json:"schema,omitempty"`
+	Fallback   *FlowFallback   `json:"fallback,omitempty"`
+	Expect     *FlowExpect     `json:"expect,omitempty"`
+	From       string          `json:"from,omitempty"`
+	Path       string          `json:"path,omitempty"`
+	Op         string          `json:"op,omitempty"`
+	OnFail     string          `json:"on_fail,omitempty"`
+	Checkpoint bool            `json:"checkpoint,omitempty"`
+	TimeoutMS  int             `json:"timeout_ms,omitempty"`
+	Foreach    *FlowLoop       `json:"foreach,omitempty"`
 }
 
 // Scope 把步骤上的 within / ignore 收成一次推理的作用域。
@@ -97,6 +110,9 @@ var flowActions = map[string]string{
 	"select":     "selector",
 	"waitfor":    "selector",
 	"wait":       "",
+	"drag":       "selector",
+	"upload":     "selector",
+	"viewport":   "",
 	"text":       "selector",
 	"texts":      "selector",
 	"attr":       "selector",
@@ -160,8 +176,9 @@ func validateSteps(steps []FlowStep, allowed map[string]bool, seen map[string]bo
 		}
 		switch need {
 		case "url":
-			if strings.TrimSpace(st.URL) == "" {
-				return fmt.Errorf("flow: step %q 需要 url", st.ID)
+			// goto 也可以只写 navigation（back / forward / reload），此时不需要 url。
+			if strings.TrimSpace(st.URL) == "" && strings.TrimSpace(st.Navigation) == "" {
+				return fmt.Errorf("flow: step %q 需要 url（或 navigation=back/forward/reload）", st.ID)
 			}
 		case "selector":
 			// 允许只写 fallback.act：第一次执行由动作模型找元素，结果写进 lock，
@@ -186,6 +203,30 @@ func validateSteps(steps []FlowStep, allowed map[string]bool, seen map[string]bo
 		case "assert":
 			if strings.TrimSpace(st.Op) == "" {
 				return fmt.Errorf("flow: step %q 需要 op", st.ID)
+			}
+		case "drag":
+			if strings.TrimSpace(st.To) == "" {
+				return fmt.Errorf("flow: step %q 的 drag 需要 to（落点选择器）", st.ID)
+			}
+		case "upload":
+			if len(st.Values) == 0 {
+				return fmt.Errorf("flow: step %q 的 upload 需要 values（文件路径列表）", st.ID)
+			}
+		case "goto":
+			switch strings.ToLower(strings.TrimSpace(st.Navigation)) {
+			case "", "goto", "back", "forward", "reload":
+			default:
+				return fmt.Errorf("flow: step %q 的 navigation 只能是 back/forward/reload，收到 %q", st.ID, st.Navigation)
+			}
+		case "screenshot":
+			switch strings.ToLower(strings.TrimSpace(st.Format)) {
+			case "", "png", "pdf":
+			default:
+				return fmt.Errorf("flow: step %q 的 format 只能是 png/pdf，收到 %q", st.ID, st.Format)
+			}
+		case "viewport":
+			if st.Width < 200 || st.Width > 4096 || st.Height < 200 || st.Height > 4096 {
+				return fmt.Errorf("flow: step %q 的 viewport 需要 width/height（200..4096）", st.ID)
 			}
 		}
 		// checkpoint 是崩溃恢复锚点：必须是一次导航，否则新标签页上没有页面状态。
@@ -218,7 +259,8 @@ func validateSteps(steps []FlowStep, allowed map[string]bool, seen map[string]bo
 }
 
 func checkVarRefs(st *FlowStep, allowed map[string]bool, loop *FlowLoop) error {
-	fields := []string{st.Value, st.URL, st.Instruction, st.Key}
+	// fallback.act 同样会被 RenderVars 渲染，漏掉它会让 dry_run 放行一个回放必失败的步骤。
+	fields := []string{st.Value, st.URL, st.Instruction, st.Key, st.To, fallbackAct(*st)}
 	fields = append(fields, st.Values...)
 	if loop != nil {
 		fields = append(fields, loop.Path)
@@ -292,11 +334,15 @@ func RenderVars(s string, vars map[string]string) (string, error) {
 	return out, nil
 }
 
-// flowFingerprint 是 lock 失效判断依据：同 host + 同 path 才复用记录的选择器。
+// flowFingerprint 是 lock 失效判断依据：同 host + 同 path + 同 query 参数名才复用。
+//
+// 值不参与比较：分页列表 ?page=1 / ?page=2 是同一套模板，选择器可以复用；
+// 参数名不同则说明是另一个视图（?tab=orders），复用记录会点错东西。
 type flowFingerprint struct {
-	Host  string `json:"host"`
-	Path  string `json:"path"`
-	Title string `json:"title,omitempty"`
+	Host      string `json:"host"`
+	Path      string `json:"path"`
+	QueryKeys string `json:"queryKeys,omitempty"`
+	Title     string `json:"title,omitempty"`
 }
 
 func fingerprintFrom(rawURL, title string) flowFingerprint {
@@ -304,17 +350,31 @@ func fingerprintFrom(rawURL, title string) flowFingerprint {
 	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
 		fp.Host = u.Host
 		fp.Path = u.Path
+		if q := u.Query(); len(q) > 0 {
+			keys := make([]string, 0, len(q))
+			for k := range q {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			fp.QueryKeys = strings.Join(keys, ",")
+		}
 	}
 	return fp
 }
 
 // intentHash 只覆盖「这一步要做什么」，不覆盖运行时变量值；
-// 作者改了 selector / instruction / fallback.act，旧 lock 就会失效。
+// 作者改了 selector / instruction / fallback.act / 推理作用域，旧 lock 就会失效。
+//
+// 新增字段一律 omitempty：老 flow 的载荷序列化结果不变，hash 保持稳定，
+// 不会因为升级插件把已有 lock 全部作废。
 func intentHash(st FlowStep) string {
 	payload := struct {
 		Do          string   `json:"do"`
 		Selector    string   `json:"selector,omitempty"`
+		To          string   `json:"to,omitempty"`
 		URL         string   `json:"url,omitempty"`
+		Navigation  string   `json:"navigation,omitempty"`
+		Expression  string   `json:"expression,omitempty"`
 		Instruction string   `json:"instruction,omitempty"`
 		Value       string   `json:"value,omitempty"`
 		Values      []string `json:"values,omitempty"`
@@ -324,10 +384,17 @@ func intentHash(st FlowStep) string {
 		Path        string   `json:"path,omitempty"`
 		Op          string   `json:"op,omitempty"`
 		Act         string   `json:"act,omitempty"`
+		Within      string   `json:"within,omitempty"`
+		Ignore      []string `json:"ignore,omitempty"`
+		Visual      bool     `json:"visual,omitempty"`
+		Format      string   `json:"format,omitempty"`
 	}{
 		Do:          strings.ToLower(strings.TrimSpace(st.Do)),
 		Selector:    strings.TrimSpace(st.Selector),
+		To:          strings.TrimSpace(st.To),
 		URL:         st.URL,
+		Navigation:  strings.ToLower(strings.TrimSpace(st.Navigation)),
+		Expression:  strings.TrimSpace(st.Expression),
 		Instruction: st.Instruction,
 		Value:       st.Value,
 		Values:      st.Values,
@@ -337,6 +404,10 @@ func intentHash(st FlowStep) string {
 		Path:        st.Path,
 		Op:          st.Op,
 		Act:         fallbackAct(st),
+		Within:      strings.TrimSpace(st.Within),
+		Ignore:      st.Ignore,
+		Visual:      st.Visual,
+		Format:      strings.ToLower(strings.TrimSpace(st.Format)),
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)

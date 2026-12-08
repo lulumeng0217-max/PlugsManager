@@ -17,7 +17,7 @@ type stagehandLikePage struct {
 	overlap atomic.Bool
 }
 
-func (p *stagehandLikePage) Act(context.Context, string, map[string]string, time.Duration) (ActOutcome, error) {
+func (p *stagehandLikePage) Act(context.Context, ActRequest) (ActOutcome, error) {
 	if p.running.Add(1) > 1 {
 		p.overlap.Store(true)
 	}
@@ -50,7 +50,7 @@ func TestModelGateAttributesCallbacksToCaller(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			ctx := WithCaller(context.Background(), caller)
-			if _, err := gated.Act(ctx, "x", nil, 0); err != nil {
+			if _, err := gated.Act(ctx, ActRequest{Instruction: "x"}); err != nil {
 				t.Error(err)
 			}
 		}()

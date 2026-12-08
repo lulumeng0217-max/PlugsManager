@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 var tabsSchema = json.RawMessage(`{

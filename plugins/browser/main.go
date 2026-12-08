@@ -3,7 +3,7 @@
 //
 // 构建:
 //
-//	go build -o bin/plugin-browser.exe ./plugins/external/browser
+//	go build -o bin/plugin-browser.exe ./plugins/browser
 //
 // 挂载(goagent.json 的 plugins section):
 //
@@ -14,7 +14,7 @@
 //	  "exec": { "command": ["bin/plugin-browser.exe"] },
 //	  "inject": ["tools", "llm"],
 //	  "injectOptional": ["fsscope", "prompt", "subagents"],
-//	  "config": { "configFile": "plugins/external/browser/browser.example.json" }
+//	  "config": { "configFile": "plugins/browser/browser.example.json" }
 //	}
 //
 // browser.json 与环境变量 AIAGENT_BROWSER_CONFIG / AIAGENT_BROWSER_ENABLED / AIAGENT_BROWSER_MODEL
@@ -28,9 +28,9 @@ import (
 	"log/slog"
 	"os"
 
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/stagehand"
-	"goagent/plugins/sdk"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/stagehand"
+	"gitee.com/meng-cl/goagent/plugins/sdk"
 )
 
 func main() {

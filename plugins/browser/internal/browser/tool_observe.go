@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"goagent/agent"
+	"gitee.com/meng-cl/goagent/agent"
 )
 
 var observeSchema = json.RawMessage(`{
@@ -64,7 +64,10 @@ func (t *ObserveTool) Run(ctx context.Context, args json.RawMessage) (agent.Tool
 	}
 	defer h.Release()
 
-	actions, err := h.Page().Observe(ctx, instruction)
+	actions, err := h.Page().Observe(ctx, ObserveRequest{
+		Instruction: instruction,
+		Scope:       Scope{Within: strings.TrimSpace(in.Within), Ignore: in.Ignore},
+	})
 	if err != nil {
 		return toolError("browser_observe", err)
 	}

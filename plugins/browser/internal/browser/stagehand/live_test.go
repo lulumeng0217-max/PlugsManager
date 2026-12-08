@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"goagent/agent"
-	llmconfig "goagent/llm/config"
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/stagehand"
+	"gitee.com/meng-cl/goagent/agent"
+	llmconfig "gitee.com/meng-cl/goagent/llm/config"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/stagehand"
 )
 
 // 运行方式（会打开一个真实的本地 Chrome）：
@@ -97,17 +97,23 @@ func TestLive(t *testing.T) {
 	}
 
 	page := pages[0]
-	data, err := page.Extract(ctx, "Extract the page heading (the h1) and the first paragraph", json.RawMessage(`{
+	data, err := page.Extract(ctx, browser.ExtractRequest{
+		Instruction: "Extract the page heading (the h1) and the first paragraph",
+		Schema: json.RawMessage(`{
       "type":"object",
       "properties":{"heading":{"type":"string"},"paragraph":{"type":"string"}},
       "required":["heading"]
-    }`))
+    }`),
+	})
 	if err != nil {
 		t.Fatalf("Extract: %v", err)
 	}
 	t.Logf("extract = %s", data)
 
-	outcome, err := page.Act(ctx, "Click the 'More information...' link on the page", nil, 2*time.Minute)
+	outcome, err := page.Act(ctx, browser.ActRequest{
+		Instruction: "Click the 'More information...' link on the page",
+		Timeout:     2 * time.Minute,
+	})
 	if err != nil {
 		t.Fatalf("Act: %v", err)
 	}

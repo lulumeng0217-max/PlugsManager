@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"goagent/llm"
+	"gitee.com/meng-cl/goagent/llm"
 )
 
 // Driver 负责拉起一个浏览器运行时。Stagehand 是本仓库的一等实现，
@@ -52,6 +52,10 @@ type Runtime interface {
 	Pages(ctx context.Context) ([]Page, error)
 	ActivePage(ctx context.Context) (Page, error)
 	SetActivePage(ctx context.Context, page Page) error
+	// SetDomainPolicy 在浏览器上下文层设置域名策略。这类策略是网络级的：
+	// allowed 非空时只允许这些主机，blocked 里的主机一律拒绝（导航与子资源都算）。
+	// 两个都为空表示清除策略。
+	SetDomainPolicy(ctx context.Context, allowed, blocked []string) error
 	// Metrics 返回这个浏览器实例累计的模型用量（Stagehand 自己记账）。
 	Metrics(ctx context.Context) (Metrics, error)
 	Close(ctx context.Context) error
@@ -59,10 +63,10 @@ type Runtime interface {
 
 // Metrics 是一个浏览器实例的累计模型用量，用于会话结束时打一行成本日志。
 type Metrics struct {
-	PromptTokens     int
-	CompletionTokens int
+	PromptTokens      int
+	CompletionTokens  int
 	CachedInputTokens int
-	ReasoningTokens  int
+	ReasoningTokens   int
 }
 
 // Scope 限定一次推理的页面范围。
@@ -140,6 +144,10 @@ type Page interface {
 	WaitForFunction(ctx context.Context, expression string, timeout time.Duration) error
 	// SetFiles 给 <input type=file> 挂上本地文件（上传封面、附件、批量导入）。
 	SetFiles(ctx context.Context, selector string, paths []string, timeout time.Duration) error
+	// Drag 把一个元素拖到另一个元素（或视口坐标）：可排序列表、拖拽上传区。
+	Drag(ctx context.Context, req DragRequest) error
+	// SetViewport 设置当前标签页的视口尺寸（CSS 像素），用于响应式页面与稳定截图。
+	SetViewport(ctx context.Context, width, height int, deviceScaleFactor float64) error
 
 	// 确定性读取。
 	Count(ctx context.Context, selector string, timeout time.Duration) (int, error)
@@ -155,6 +163,24 @@ type PDFOptions struct {
 	Landscape       bool
 	PrintBackground bool
 	PageRanges      string
+}
+
+// Point 是视口坐标（CSS 像素），与鼠标事件用的坐标系一致。
+type Point struct {
+	X float64
+	Y float64
+}
+
+// DragRequest 是一次拖拽。
+//
+// From 必填（起点元素选择器）；落点二选一：To 是元素选择器，ToPoint 是显式视口坐标
+// （画布、滑块这类没有可定位目标节点的场景用）。两者都为空时返回参数错误。
+type DragRequest struct {
+	From    string
+	To      string
+	ToPoint *Point
+	Steps   int
+	Timeout time.Duration
 }
 
 // ActOutcome 是一次自然语言动作的执行结果。

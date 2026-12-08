@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"goagent/core/statedir"
+	"gitee.com/meng-cl/goagent/core/statedir"
 )
 
 // 运行期产物写到状态目录；测试指向临时目录，不污染开发机的用户缓存。

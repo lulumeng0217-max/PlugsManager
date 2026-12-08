@@ -15,9 +15,9 @@ import (
 	"strings"
 	"sync"
 
-	"goagent/agent"
-	"goagent/plugins/external/browser/internal/browser"
-	"goagent/plugins/external/browser/internal/browser/stagehand"
+	"gitee.com/meng-cl/goagent/agent"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
+	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser/stagehand"
 )
 
 // flow 子命令:不经过宿主,直接在本进程里列出、校验、运行 flow 文件(CI / 本地调试用)。
@@ -179,6 +179,7 @@ func (c flowCLI) runFlow(args []string) int {
 	var vars kvFlag
 	slot := fs.Int("slot", 0, "浏览器槽位(1..maxBrowsers)")
 	dryRun := fs.Bool("dry-run", false, "只校验变量和 selector")
+	refresh := fs.Bool("refresh", false, "忽略 extract 缓存重新抽取")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
 	keepTab := fs.Bool("keep-tab", false, "跑完保留标签页")
 	workspace := fs.String("workspace", "", "工作区目录(profile 默认落在这里)")
@@ -225,7 +226,7 @@ func (c flowCLI) runFlow(args []string) int {
 	defer stop()
 	ctx = agent.WithScope(ctx, agent.RequestScope{SessionID: "flow-cli", UserID: "local", TaskID: "flow-cli", WorkspaceDir: wd})
 
-	out, err := mgr.RunFlow(ctx, browser.FlowRunRequest{Flow: pos[0], Slot: *slot, Vars: varsMap, DryRun: *dryRun, KeepTab: *keepTab})
+	out, err := mgr.RunFlow(ctx, browser.FlowRunRequest{Flow: pos[0], Slot: *slot, Vars: varsMap, DryRun: *dryRun, Refresh: *refresh, KeepTab: *keepTab})
 	if err != nil {
 		return c.fail("执行 flow 失败", err)
 	}
