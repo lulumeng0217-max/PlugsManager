@@ -1,0 +1,1031 @@
+// Package stagehand 是 browser.Driver 的 Stagehand v4 实现。
+//
+// 它是整个仓库唯一 import Stagehand SDK 的地方；Manager、工具和安全策略都只依赖
+// agent/browser 里的窄接口，因此以后换 Browserbase / 别的 CDP 驱动不用动上层。
+package stagehand
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	sh "github.com/browserbase/stagehand/packages/sdk-go/v4"
+
+	"goagent/llm"
+	"goagent/plugins/external/browser/internal/browser"
+)
+
+// Options 配置驱动。
+type Options struct {
+	Logger *slog.Logger
+}
+
+// Driver 使用 Stagehand v4 启动一个可见的本地 Chrome。
+type Driver struct {
+	logger *slog.Logger
+}
+
+var _ browser.Driver = (*Driver)(nil)
+
+// wrapErr 把 SDK 的“CDP 连接已断开”归到 browser.ErrRuntimeGone。
+//
+// 用户手动关掉 Chrome 窗口后，SDK 会把底层 WebSocket 判死在
+// ErrCDPConnectionClosed 上，之后每个调用都只会返回这个错误。
+// 只有这一类错误说明“整个浏览器没了”；交给 Manager 去丢弃运行时并重新启动，
+// 其余错误仍然当普通失败上报。
+func wrapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sh.ErrCDPConnectionClosed) || errors.Is(err, sh.ErrCDPClientClosed) {
+		return fmt.Errorf("%w: %v", browser.ErrRuntimeGone, err)
+	}
+	return err
+}
+
+// NewDriver 创建 Stagehand 驱动。
+func NewDriver(opts Options) *Driver {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Driver{logger: logger}
+}
+
+// Launch 启动本地 Chrome 并创建 Stagehand 客户端。
+func (d *Driver) Launch(ctx context.Context, cfg browser.LaunchConfig) (browser.Runtime, error) {
+	if cfg.Generate == nil {
+		return nil, errors.New("stagehand: 未配置模型回调（browser.Deps.Generate），无法启动")
+	}
+	// Chrome 对相对 --user-data-dir 的处理是“启动但不可用”：不写 profile、
+	// 不开调试端口。提前报清楚的错误，避免白等一轮超时。
+	if cfg.UserDataDir != "" && !filepath.IsAbs(cfg.UserDataDir) {
+		return nil, fmt.Errorf("stagehand: userDataDir 必须是绝对路径（Chrome 会忽略相对路径）: %q", cfg.UserDataDir)
+	}
+
+	launchOpts := &sh.LocalBrowserLaunchOptions{
+		ExecutablePath:      cfg.ExecutablePath,
+		Headless:            cfg.Headless,
+		UserDataDir:         cfg.UserDataDir,
+		PreserveUserDataDir: cfg.PreserveUserDataDir,
+		Args:                cfg.Args,
+	}
+	if cfg.DownloadsDir != "" {
+		launchOpts.DownloadsPath = cfg.DownloadsDir
+		accept := cfg.AcceptDownloads
+		launchOpts.AcceptDownloads = &accept
+	}
+
+	bs, err := sh.LaunchLocalBrowser(ctx, launchOpts)
+	if err != nil {
+		return nil, fmt.Errorf("stagehand: 启动 Chrome 失败（可用 executablePath 指定 Chrome/Edge，或用 headless=true 排查）: %w", err)
+	}
+
+	createOpts := sh.CreateOptions{
+		Browser:  bs,
+		Generate: wrapGenerate(cfg.Generate),
+		Logging: &sh.StagehandClientLoggingConfig{
+			Level: sh.StagehandClientLogLevelWarn,
+		},
+	}
+	// selfHeal 是实例级开关：回放的 Action 选择器失效时，Stagehand 重新推理
+	// 一次再重试。flow 自己有 fallback.act 兜底，这条主要给 browser_act
+	// 的 selector 确定性路径用（否则页面小改一次就是硬失败）。
+	selfHeal := cfg.SelfHeal
+	createOpts.SelfHeal = &selfHeal
+	if cfg.DOMSettleTimeout > 0 {
+		ms := int(cfg.DOMSettleTimeout / time.Millisecond)
+		createOpts.DOMSettleTimeoutMs = &ms
+	}
+
+	client, err := sh.Create(ctx, createOpts)
+	if err != nil {
+		_ = bs.Close(context.WithoutCancel(ctx))
+		return nil, fmt.Errorf("stagehand: 初始化失败: %w", err)
+	}
+
+	bc, err := bs.Context()
+	if err != nil {
+		_ = client.Close(context.WithoutCancel(ctx))
+		_ = bs.Close(context.WithoutCancel(ctx))
+		return nil, fmt.Errorf("stagehand: 取浏览器上下文失败: %w", err)
+	}
+
+	return &runtime{
+		client:          client,
+		browser:         bs,
+		ctx:             bc,
+		logger:          d.logger,
+		gen:             cfg.Generate,
+		maxExtractChars: cfg.MaxExtractChars,
+		includeIframes:  cfg.IncludeIframes,
+	}, nil
+}
+
+type runtime struct {
+	client          *sh.Stagehand
+	browser         *sh.Browser
+	ctx             *sh.BrowserContext
+	logger          *slog.Logger
+	gen             browser.GenerateFunc
+	maxExtractChars int
+	includeIframes  bool
+}
+
+var _ browser.Runtime = (*runtime)(nil)
+
+func (r *runtime) NewPage(ctx context.Context, url string) (browser.Page, error) {
+	var (
+		p   *sh.Page
+		err error
+	)
+	if url == "" {
+		p, err = r.ctx.NewPage(ctx)
+	} else {
+		p, err = r.ctx.NewPage(ctx, url)
+	}
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	return r.wrap(p), nil
+}
+
+func (r *runtime) wrap(p *sh.Page) browser.Page {
+	return &page{
+		p:               p,
+		client:          r.client,
+		gen:             r.gen,
+		maxExtractChars: r.maxExtractChars,
+		includeIframes:  r.includeIframes,
+	}
+}
+
+func (r *runtime) Pages(ctx context.Context) ([]browser.Page, error) {
+	pages, err := r.ctx.Pages(ctx)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	out := make([]browser.Page, 0, len(pages))
+	for _, p := range pages {
+		if p == nil {
+			continue
+		}
+		out = append(out, r.wrap(p))
+	}
+	return out, nil
+}
+
+func (r *runtime) ActivePage(ctx context.Context) (browser.Page, error) {
+	p, err := r.ctx.ActivePage(ctx)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	if p == nil {
+		return nil, nil
+	}
+	return r.wrap(p), nil
+}
+
+func (r *runtime) SetActivePage(ctx context.Context, p browser.Page) error {
+	sp, ok := p.(*page)
+	if !ok {
+		return errors.New("stagehand: SetActivePage 收到非本驱动的 page")
+	}
+	return wrapErr(r.ctx.SetActivePage(ctx, sp.p))
+}
+
+// Metrics 返回 Stagehand 自己累计的模型用量。
+// 关浏览器时顺手打一行，方便回答“这个会话的浏览器花了多少 token”。
+func (r *runtime) Metrics(ctx context.Context) (browser.Metrics, error) {
+	m, err := r.client.Metrics(ctx)
+	if err != nil {
+		return browser.Metrics{}, wrapErr(err)
+	}
+	return browser.Metrics{
+		PromptTokens:      int(m.TotalPromptTokens),
+		CompletionTokens:  int(m.TotalCompletionTokens),
+		CachedInputTokens: int(m.TotalCachedInputTokens),
+	}, nil
+}
+
+func (r *runtime) Close(ctx context.Context) error {
+	if r.logger != nil && r.client != nil {
+		// 关闭过程本身可能已经失败，用量只是诊断信息，读不到就算了。
+		if m, err := r.Metrics(context.WithoutCancel(ctx)); err == nil {
+			r.logger.Info("浏览器模型用量",
+				"prompt_tokens", m.PromptTokens,
+				"completion_tokens", m.CompletionTokens,
+				"cached_input_tokens", m.CachedInputTokens,
+			)
+		}
+	}
+	var errs []error
+	if r.client != nil {
+		if err := r.client.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r.browser != nil {
+		if err := r.browser.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return wrapErr(errors.Join(errs...))
+}
+
+type page struct {
+	p      *sh.Page
+	client *sh.Stagehand
+	gen    browser.GenerateFunc
+
+	maxExtractChars int
+	includeIframes  bool
+}
+
+var _ browser.Page = (*page)(nil)
+
+func (p *page) ID() string { return p.p.PageID() }
+
+func (p *page) URL(ctx context.Context) (string, error) {
+	u, err := p.p.URL(ctx)
+	return u, wrapErr(err)
+}
+
+func (p *page) Title(ctx context.Context) (string, error) {
+	t, err := p.p.Title(ctx)
+	return t, wrapErr(err)
+}
+
+func (p *page) Goto(ctx context.Context, url string) error {
+	_, err := p.p.Goto(ctx, url, nil)
+	return wrapErr(err)
+}
+
+func (p *page) Reload(ctx context.Context) error {
+	_, err := p.p.Reload(ctx, nil)
+	return wrapErr(err)
+}
+
+func (p *page) GoBack(ctx context.Context) error {
+	_, err := p.p.GoBack(ctx, nil)
+	return wrapErr(err)
+}
+
+func (p *page) GoForward(ctx context.Context) error {
+	_, err := p.p.GoForward(ctx, nil)
+	return wrapErr(err)
+}
+
+// scopeOptions 把作用域翻译成 SDK 的 Locator / IgnoreLocators。
+//
+// 文档里这是最快的省 token 手段：只快照一个容器、剔除噪声子树。
+// 它同时会让这次调用跳过 Stagehand 的服务端缓存，但本地 Chrome
+// 本来就没有服务端缓存（要求 Browserbase 浏览器），所以对这里没有代价。
+func (p *page) scopeOptions(scope browser.Scope) (*sh.PageLocator, []*sh.PageLocator) {
+	var locator *sh.PageLocator
+	if within := strings.TrimSpace(scope.Within); within != "" {
+		locator = p.p.Locator(browser.NormalizeSelector(within))
+	}
+	ignore := make([]*sh.PageLocator, 0, len(scope.Ignore))
+	for _, sel := range scope.Ignore {
+		if sel = strings.TrimSpace(sel); sel == "" {
+			continue
+		}
+		ignore = append(ignore, p.p.Locator(browser.NormalizeSelector(sel)))
+	}
+	return locator, ignore
+}
+
+func (p *page) Act(ctx context.Context, req browser.ActRequest) (browser.ActOutcome, error) {
+	instruction := strings.TrimSpace(req.Instruction)
+	opts := &sh.StagehandClientActOptions{Page: p.p}
+	if len(req.Variables) > 0 {
+		opts.Variables = toVariables(req.Variables)
+	}
+	if req.Timeout > 0 {
+		// Stagehand 的 timeout 单位是毫秒（不是秒）。
+		ms := float64(req.Timeout) / float64(time.Millisecond)
+		opts.Timeout = &ms
+	}
+	opts.Locator, opts.IgnoreLocators = p.scopeOptions(req.Scope)
+
+	res, err := p.client.Act(ctx, sh.ActInstruction(instruction), opts)
+	if err == nil && res.Data.Success {
+		return browser.ActOutcome{
+			Success:     true,
+			Message:     res.Data.Message,
+			Description: res.Data.ActionDescription,
+			Actions:     fromActions(res.Data.Actions),
+			Usage:       fromResultUsage(res.Metadata.Usage),
+			CacheStatus: string(res.Metadata.Cache.Status),
+		}, nil
+	}
+
+	// Act 失败时退回「observe + 确定性执行」。模型偶尔选不出动作，
+	// 但 observe 往往能给出选择器；这一步不会扩大权限（仍在用户确认之后）。
+	if outcome, ok := p.actFallback(ctx, instruction, res.Data.Message, req.Scope); ok {
+		return outcome, nil
+	}
+	if err != nil {
+		return browser.ActOutcome{}, wrapErr(err)
+	}
+	return browser.ActOutcome{
+		Success:     res.Data.Success,
+		Message:     res.Data.Message,
+		Description: res.Data.ActionDescription,
+		Actions:     fromActions(res.Data.Actions),
+		Usage:       fromResultUsage(res.Metadata.Usage),
+		CacheStatus: string(res.Metadata.Cache.Status),
+	}, nil
+}
+
+// actFallback 用 observe 的结果执行第一个可确定的动作。
+//
+// 只在结果唯一时兜底：observe 返回多个候选时，随手点第一个很容易“点了别的东西
+// 却报告成功”（例如想点展开箭头，却点中整行，只是选中没有展开）。这种时候
+// 把 Act 的失败原样交回模型，让它带上 selector 精确重试，比猜一个更安全。
+func (p *page) actFallback(ctx context.Context, instruction, reason string, scope browser.Scope) (browser.ActOutcome, bool) {
+	actions, err := p.Observe(ctx, browser.ObserveRequest{Instruction: instruction, Scope: scope})
+	if err != nil {
+		return browser.ActOutcome{}, false
+	}
+	candidates := make([]browser.ObserveAction, 0, len(actions))
+	for _, a := range actions {
+		if a.Selector != "" {
+			candidates = append(candidates, a)
+		}
+	}
+	if len(candidates) != 1 {
+		return browser.ActOutcome{}, false
+	}
+	a := candidates[0]
+	if err := p.Exec(ctx, a); err != nil {
+		return browser.ActOutcome{}, false
+	}
+	msg := "已执行：" + firstNonEmpty(a.Description, instruction)
+	if reason != "" {
+		msg += "（Act 未找到动作，已用 observe 结果执行）"
+	}
+	return browser.ActOutcome{
+		Success:     true,
+		Message:     msg,
+		Description: a.Description,
+		Actions:     actions,
+	}, true
+}
+
+// Exec 直接执行 observe 给出的选择器动作，绕过 Stagehand 的动作模型。
+//
+// 这是 browser_observe → browser_act(selector=...) 这条确定性路径的落点：
+// 模型已经拿到了具体元素，就不该再让 Stagehand 重新“理解”一遍 instruction。
+func (p *page) Exec(ctx context.Context, a browser.ObserveAction) error {
+	a.Selector = browser.NormalizeSelector(a.Selector)
+	return p.execAction(ctx, a)
+}
+
+// ── 确定性层：flow runner 直接调用，不经过动作模型 ──────────────
+
+// locatorOpts 把 duration 转成 SDK 的毫秒超时选项；<=0 表示用 SDK 默认值。
+func locatorOpts(timeout time.Duration) []*sh.LocatorOptions {
+	if timeout <= 0 {
+		return nil
+	}
+	ms := float64(timeout) / float64(time.Millisecond)
+	return []*sh.LocatorOptions{{Timeout: &ms}}
+}
+
+func clickOpts(timeout time.Duration) *sh.LocatorClickOptions {
+	if timeout <= 0 {
+		return nil
+	}
+	ms := float64(timeout) / float64(time.Millisecond)
+	return &sh.LocatorClickOptions{Timeout: &ms}
+}
+
+func typeOpts(timeout time.Duration) *sh.LocatorTypeOptions {
+	if timeout <= 0 {
+		return nil
+	}
+	ms := float64(timeout) / float64(time.Millisecond)
+	return &sh.LocatorTypeOptions{Timeout: &ms}
+}
+
+// 确定性层同样要经过 wrapErr：用户中途关掉 Chrome 时，它返回的是同一个
+// “CDP 连接已关闭”，只有包成 ErrRuntimeGone，Manager 才会丢弃运行时重启。
+func (p *page) Click(ctx context.Context, selector string, timeout time.Duration) error {
+	return wrapErr(p.p.Locator(browser.NormalizeSelector(selector)).Click(ctx, clickOpts(timeout)))
+}
+
+func (p *page) DblClick(ctx context.Context, selector string, timeout time.Duration) error {
+	opts := clickOpts(timeout)
+	if opts == nil {
+		opts = &sh.LocatorClickOptions{}
+	}
+	count := 2
+	opts.ClickCount = &count
+	return wrapErr(p.p.Locator(browser.NormalizeSelector(selector)).Click(ctx, opts))
+}
+
+func (p *page) Hover(ctx context.Context, selector string, timeout time.Duration) error {
+	return wrapErr(p.p.Locator(browser.NormalizeSelector(selector)).Hover(ctx, locatorOpts(timeout)...))
+}
+
+func (p *page) Fill(ctx context.Context, selector, value string, timeout time.Duration) error {
+	return wrapErr(p.p.Locator(browser.NormalizeSelector(selector)).Fill(ctx, value, locatorOpts(timeout)...))
+}
+
+func (p *page) Type(ctx context.Context, selector, text string, timeout time.Duration) error {
+	return wrapErr(p.p.Locator(browser.NormalizeSelector(selector)).Type(ctx, text, typeOpts(timeout)))
+}
+
+func (p *page) Press(ctx context.Context, selector, key string, timeout time.Duration) error {
+	// SDK 没有 locator.press；先用 JS 聚焦目标（不点击，避免触发副作用），再发按键。
+	if strings.TrimSpace(selector) != "" {
+		selJSON, _ := json.Marshal(browser.NormalizeSelector(selector))
+		expr := fmt.Sprintf(`(() => { const el = %s; if (el) el.focus(); return !!el; })()`, selectorExpr(selJSON))
+		if _, err := p.p.Evaluate(ctx, expr); err != nil {
+			return wrapErr(err)
+		}
+	}
+	return p.p.KeyPress(ctx, key, nil)
+}
+
+func (p *page) Select(ctx context.Context, selector string, values []string, timeout time.Duration) error {
+	_, err := p.p.Locator(browser.NormalizeSelector(selector)).SelectOption(ctx, sh.StringList(values), locatorOpts(timeout)...)
+	return wrapErr(err)
+}
+
+// WaitFor 等待选择器进入指定状态。
+//
+// SDK 的超时不是错误：Page.WaitForSelector 超时返回 (false, nil)。这里必须把
+// matched=false 翻成错误，否则 flow 的 waitfor 步骤会在条件没满足时报告成功。
+func (p *page) WaitFor(ctx context.Context, selector, state string, timeout time.Duration) error {
+	opts := &sh.PageWaitForSelectorOptions{}
+	if timeout > 0 {
+		ms := int(timeout / time.Millisecond)
+		opts.Timeout = &ms
+	}
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "", "visible":
+		v := sh.PageWaitForSelectorOptionsStateVisible
+		opts.State = &v
+	case "attached":
+		v := sh.PageWaitForSelectorOptionsStateAttached
+		opts.State = &v
+	case "hidden":
+		v := sh.PageWaitForSelectorOptionsStateHidden
+		opts.State = &v
+	case "detached":
+		v := sh.PageWaitForSelectorOptionsStateDetached
+		opts.State = &v
+	default:
+		return fmt.Errorf("waitFor: 不支持的状态 %q（visible/attached/hidden/detached）", state)
+	}
+	matched, err := p.p.WaitForSelector(ctx, browser.NormalizeSelector(selector), opts)
+	if err != nil {
+		return wrapErr(err)
+	}
+	if !matched {
+		waited := ""
+		if timeout > 0 {
+			waited = "，" + timeout.String()
+		}
+		return fmt.Errorf("waitFor: 等待 %s 进入 %q 超时%s", selector, firstNonEmpty(state, "visible"), waited)
+	}
+	return nil
+}
+
+func (p *page) Count(ctx context.Context, selector string, timeout time.Duration) (int, error) {
+	n, err := p.p.Locator(browser.NormalizeSelector(selector)).Count(ctx, locatorOpts(timeout)...)
+	return n, wrapErr(err)
+}
+
+func (p *page) IsVisible(ctx context.Context, selector string, timeout time.Duration) (bool, error) {
+	v, err := p.p.Locator(browser.NormalizeSelector(selector)).IsVisible(ctx, locatorOpts(timeout)...)
+	return v, wrapErr(err)
+}
+
+func (p *page) InnerText(ctx context.Context, selector string, timeout time.Duration) (string, error) {
+	t, err := p.p.Locator(browser.NormalizeSelector(selector)).InnerText(ctx, locatorOpts(timeout)...)
+	return t, wrapErr(err)
+}
+
+// InnerTexts 读取所有匹配元素的文本。
+//
+// 逐个 Nth().InnerText() 会产生 N 次 CDP 往返，几百行的列表就是几百倍延迟；
+// 这里先用一次 Evaluate 取全部文本。Locator 会自动穿透 shadow DOM，而
+// querySelectorAll 不会，所以数量对不上（或 text= 选择器）时退回逐个读取，
+// 保证结果和 Locator 语义一致。
+func (p *page) InnerTexts(ctx context.Context, selector string, timeout time.Duration) ([]string, error) {
+	sel := browser.NormalizeSelector(selector)
+	base := p.p.Locator(sel)
+	n, err := base.Count(ctx, locatorOpts(timeout)...)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	if n > 2000 {
+		n = 2000
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if !strings.HasPrefix(strings.ToLower(sel), "text=") {
+		if texts, ok := p.innerTextsBulk(ctx, sel, n); ok {
+			return texts, nil
+		}
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		loc, err := base.Nth(i)
+		if err != nil {
+			return nil, wrapErr(err)
+		}
+		text, err := loc.InnerText(ctx, locatorOpts(timeout)...)
+		if err != nil {
+			return nil, wrapErr(err)
+		}
+		out = append(out, text)
+	}
+	return out, nil
+}
+
+// innerTextsBulk 一次取回全部匹配元素的 innerText；数量与 n 不一致时返回 false。
+func (p *page) innerTextsBulk(ctx context.Context, selector string, n int) ([]string, bool) {
+	selJSON, _ := json.Marshal(selector)
+	expr := fmt.Sprintf(`(() => {
+  const s = %s;
+  let els = [];
+  try {
+    if (s.startsWith('xpath=')) {
+      const r = document.evaluate(s.slice(6), document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      for (let i = 0; i < r.snapshotLength; i++) els.push(r.snapshotItem(i));
+    } else {
+      els = Array.from(document.querySelectorAll(s));
+    }
+  } catch (e) { return []; }
+  return els.slice(0, 2000).map(e => e ? (e.innerText || e.textContent || '') : '');
+})()`, string(selJSON))
+	raw, err := p.p.Evaluate(ctx, expr)
+	if err != nil {
+		return nil, false
+	}
+	var texts []string
+	if err := json.Unmarshal(raw, &texts); err != nil || len(texts) != n {
+		return nil, false
+	}
+	return texts, true
+}
+
+func (p *page) LocatorValue(ctx context.Context, selector string, timeout time.Duration) (string, error) {
+	v, err := p.p.Locator(browser.NormalizeSelector(selector)).InputValue(ctx, locatorOpts(timeout)...)
+	return v, wrapErr(err)
+}
+
+func (p *page) Attr(ctx context.Context, selector, name string, timeout time.Duration) (string, error) {
+	// SDK 的 Locator 没有属性 getter；用页面内 JS 读，兼容 xpath= / text= / css。
+	selJSON, _ := json.Marshal(browser.NormalizeSelector(selector))
+	nameJSON, _ := json.Marshal(name)
+	expr := fmt.Sprintf(`(() => { const el = %s; return el ? (el.getAttribute(%s) || '') : ''; })()`,
+		selectorExpr(selJSON), nameJSON)
+	raw, err := p.p.Evaluate(ctx, expr)
+	if err != nil {
+		return "", wrapErr(err)
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", fmt.Errorf("attr: 解析返回值失败: %w", err)
+	}
+	return out, nil
+}
+
+// selectorExpr 是一段返回元素（或 null）的 JS 表达式，兼容 css / xpath= / text=。
+func selectorExpr(selJSON []byte) string {
+	return fmt.Sprintf(`(() => {
+  const s = %s;
+  try {
+    if (s.startsWith('xpath=')) {
+      return document.evaluate(s.slice(6), document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    }
+    if (s.startsWith('text=')) {
+      const t = s.slice(5);
+      return Array.from(document.querySelectorAll('*')).find(e => (e.textContent || '').includes(t)) || null;
+    }
+    return document.querySelector(s);
+  } catch (e) { return null; }
+})()`, string(selJSON))
+}
+
+// Replay 按顺序把记录的动作交给 Stagehand 的 ObservedAction 回放：
+// 跳过推理、页面快照和 DOM settle；任意一步失败就整体失败，由调用方回落 fallback.act。
+func (p *page) Replay(ctx context.Context, actions []browser.ObserveAction) error {
+	for _, a := range actions {
+		selector := browser.NormalizeSelector(a.Selector)
+		if selector == "" {
+			return errors.New("replay: 动作缺少 selector")
+		}
+		method := strings.ToLower(strings.TrimSpace(a.Method))
+		action := sh.Action{
+			Selector:    selector,
+			Description: a.Description,
+			Arguments:   a.Arguments,
+		}
+		if method != "" {
+			action.Method = &method
+		}
+		res, err := p.client.Act(ctx, sh.ObservedAction(action), &sh.StagehandClientActOptions{Page: p.p})
+		if err != nil {
+			return wrapErr(err)
+		}
+		if !res.Data.Success {
+			return fmt.Errorf("replay %s %s: %s", firstNonEmpty(method, "action"), selector, firstNonEmpty(res.Data.Message, "未成功"))
+		}
+	}
+	return nil
+}
+
+func (p *page) execAction(ctx context.Context, a browser.ObserveAction) error {
+	loc := p.p.Locator(a.Selector)
+	// observe 返回的 method 是 camelCase（doubleClick / scrollTo / nextChunk），
+	// 记录下来的 flow 用的是下划线写法，这里统一去掉分隔符再比较，
+	// 避免同一个动作因为写法不同被判成“不支持的动作”。
+	switch method := strings.ToLower(actionMethodKey(a.Method)); method {
+	case "click":
+		return wrapErr(loc.Click(ctx, nil))
+	case "doubleclick":
+		count := 2
+		return wrapErr(loc.Click(ctx, &sh.LocatorClickOptions{ClickCount: &count}))
+	case "hover":
+		return wrapErr(loc.Hover(ctx))
+	case "fill":
+		if len(a.Arguments) == 0 {
+			return errors.New("fill 缺少参数")
+		}
+		return wrapErr(loc.Fill(ctx, a.Arguments[0]))
+	case "type":
+		if len(a.Arguments) == 0 {
+			return errors.New("type 缺少参数")
+		}
+		return wrapErr(loc.Type(ctx, a.Arguments[0], nil))
+	case "select", "selectoption", "selectoptionfromdropdown":
+		if len(a.Arguments) == 0 {
+			return errors.New("select 缺少参数")
+		}
+		_, err := loc.SelectOption(ctx, sh.StringList(a.Arguments))
+		return wrapErr(err)
+	case "press":
+		if len(a.Arguments) == 0 {
+			return errors.New("press 缺少参数")
+		}
+		return p.Press(ctx, a.Selector, a.Arguments[0], 0)
+	case "scrollto", "scroll":
+		if percent, ok := parseScrollPercent(a.Arguments); ok {
+			return wrapErr(loc.ScrollTo(ctx, percent))
+		}
+		// 没给具体位置时把它滚进视口，而不是按 0% 滚到容器顶部。
+		selJSON, _ := json.Marshal(a.Selector)
+		_, err := p.p.Evaluate(ctx, fmt.Sprintf(
+			`(() => { const el = %s; if (el) el.scrollIntoView({block: 'center'}); return !!el; })()`, selectorExpr(selJSON)))
+		return wrapErr(err)
+	case "nextchunk":
+		_, err := p.p.Evaluate(ctx, "window.scrollBy(0, Math.round(window.innerHeight * 0.9))")
+		return wrapErr(err)
+	case "prevchunk":
+		_, err := p.p.Evaluate(ctx, "window.scrollBy(0, -Math.round(window.innerHeight * 0.9))")
+		return wrapErr(err)
+	default:
+		return fmt.Errorf("不支持的动作 method: %q", a.Method)
+	}
+}
+
+// actionMethodKey 把 method 归一成比较用的键：转小写并去掉 - _ 空格，
+// 让 doubleClick / double_click / double-click 落到同一个分支。
+func actionMethodKey(method string) string {
+	return strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(method)))
+}
+
+// parseScrollPercent 把 "50" / "50%" 转成 Stagehand 的 ScrollPercent。
+func parseScrollPercent(args []string) (sh.ScrollPercent, bool) {
+	if len(args) == 0 {
+		return sh.ScrollPercent{}, false
+	}
+	raw := strings.TrimSpace(args[0])
+	if raw == "" {
+		return sh.ScrollPercent{}, false
+	}
+	if strings.HasSuffix(raw, "%") {
+		if _, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(raw, "%")), 64); err != nil {
+			return sh.ScrollPercent{}, false
+		}
+		return sh.NamedScrollPercent(raw), true
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return sh.ScrollPercent{}, false
+	}
+	return sh.NumericScrollPercent(v), true
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (p *page) Observe(ctx context.Context, req browser.ObserveRequest) ([]browser.ObserveAction, error) {
+	instruction := strings.TrimSpace(req.Instruction)
+	opts := &sh.StagehandClientObserveOptions{Page: p.p}
+	opts.Locator, opts.IgnoreLocators = p.scopeOptions(req.Scope)
+	res, err := p.client.Observe(ctx, &instruction, opts)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	return fromActions(res.Data), nil
+}
+
+func (p *page) Extract(ctx context.Context, req browser.ExtractRequest) (json.RawMessage, error) {
+	instruction := strings.TrimSpace(req.Instruction)
+	locator, ignore := p.scopeOptions(req.Scope)
+
+	if len(req.Schema) == 0 {
+		// 没给 schema 时沿用 Stagehand 自己的通用抽取。
+		opts := &sh.StagehandClientExtractOptions{Page: p.p, Locator: locator, IgnoreLocators: ignore}
+		if req.Visual {
+			on := true
+			opts.Screenshot = &on
+		}
+		res, err := sh.Extract[map[string]any](ctx, p.client, instruction, opts)
+		if err != nil {
+			return nil, wrapErr(err)
+		}
+		return json.Marshal(res.Data)
+	}
+
+	// 给了 schema 时由我们自己完成“页面快照 + schema 约束 + 校验修复”。
+	// 这样嵌套对象、数组、required/enum 都由标准 JSON Schema 保证，
+	// 不受 Go SDK 只能按 Go 类型推导 schema 的限制。
+	if p.gen == nil {
+		return nil, errors.New("stagehand: 抽取需要模型回调，但 Generate 未配置")
+	}
+	content, err := p.extractContext(ctx, req.Scope)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	parts := []browser.GeneratePart{{Type: "text", Text: "Instruction:\n" + instruction + "\n\nPage content:\n" + content}}
+	if req.Visual {
+		// 视觉抽取：把当前视口一起交给模型，读图表、canvas、颜色角标这类
+		// 空间树里没有的信息。截图失败不阻断抽取，退化成纯文本。
+		if shot, shotErr := p.Screenshot(ctx, false); shotErr == nil && len(shot) > 0 {
+			parts = append(parts, browser.GeneratePart{
+				Type:       "image",
+				MIMEType:   "image/png",
+				DataBase64: base64.StdEncoding.EncodeToString(shot),
+			})
+		}
+	}
+	resp, err := p.gen(ctx, browser.GenerateRequest{
+		System: "You extract structured data from a web page (accessibility-tree snapshot or extracted text, " +
+			"plus an optional screenshot of the viewport). " +
+			"Use only facts present in the provided content. Return JSON that matches the given schema exactly. " +
+			"Use null for missing scalar values and omit fields only when the schema allows it.",
+		Messages: []browser.GenerateMessage{{
+			Role:  "user",
+			Parts: parts,
+		}},
+		Schema:     req.Schema,
+		SchemaName: "extraction",
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Structured) == 0 {
+		return nil, errors.New("stagehand: 抽取模型没有返回结构化 JSON")
+	}
+	return resp.Structured, nil
+}
+
+// extractContext 取页面可读内容。优先用 Stagehand 的可访问性树快照，
+// 失败时退回 document.body.innerText。
+//
+// 带作用域时改用页面内脚本取子树文本：自定义 schema 的抽取不经过 SDK 的
+// extract，拿不到 Locator/IgnoreLocators 选项，只能在内容侧做裁剪。
+// Within 匹配不到时直接报错，而不是悄悄退回整页（否则模型会以为裁剪生效了）。
+func (p *page) extractContext(ctx context.Context, scope browser.Scope) (string, error) {
+	var text string
+	if within := strings.TrimSpace(scope.Within); within != "" {
+		scoped, err := p.scopedText(ctx, scope)
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(scoped) == "" {
+			return "", fmt.Errorf("stagehand: within=%q 没有匹配到可读文本（检查选择器，或用 browser_observe 确认）", within)
+		}
+		text = scoped
+	} else if len(scope.Ignore) > 0 {
+		if scoped, err := p.scopedText(ctx, scope); err == nil {
+			text = scoped
+		}
+	}
+	if strings.TrimSpace(text) == "" {
+		if snap, err := p.p.Snapshot(ctx, &sh.PageSnapshotOptions{IncludeIframes: boolPtr(p.includeIframes)}); err == nil {
+			text = snap.FormattedTree
+		}
+	}
+	if strings.TrimSpace(text) == "" {
+		raw, err := p.p.Evaluate(ctx, "document.body ? document.body.innerText : ''")
+		if err != nil {
+			return "", fmt.Errorf("stagehand: 读取页面内容失败: %w", err)
+		}
+		_ = json.Unmarshal(raw, &text)
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", errors.New("stagehand: 页面没有可抽取的文本内容")
+	}
+	if max := p.maxExtractChars; max > 0 && len(text) > max {
+		text = text[:max] + "\n\n[内容已截断]"
+	}
+	if u, err := p.p.URL(ctx); err == nil && u != "" {
+		text = "URL: " + u + "\n\n" + text
+	}
+	return text, nil
+}
+
+// scopedText 只取作用域内的可见文本。
+//
+// 遍历时跳过 Ignore 命中的元素及其后代，也跳过 display:none / visibility:hidden
+// 和 script/style 一类不可见内容。返回纯文本而非可访问性树：作用域化的目的就是
+// 省 token，结构信息在列表/详情抽取里通常用不上。
+func (p *page) scopedText(ctx context.Context, scope browser.Scope) (string, error) {
+	withinJSON, _ := json.Marshal(strings.TrimSpace(scope.Within))
+	ignoreJSON, _ := json.Marshal(scope.Ignore)
+	expr := fmt.Sprintf(`(() => {
+  const within = %s;
+  const ignore = %s;
+  const resolve = (s) => {
+    if (!s) return [];
+    try {
+      if (s.startsWith('xpath=')) {
+        const r = document.evaluate(s.slice(6), document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        const out = [];
+        for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
+        return out;
+      }
+      if (s.startsWith('text=')) {
+        const t = s.slice(5);
+        return Array.from(document.querySelectorAll('*')).filter(e => (e.textContent || '').includes(t));
+      }
+      return Array.from(document.querySelectorAll(s));
+    } catch (e) { return []; }
+  };
+  const root = within ? resolve(within)[0] : document.body;
+  if (!root) return '';
+  const skip = new Set();
+  for (const s of ignore) for (const el of resolve(s)) skip.add(el);
+  const out = [];
+  const walk = (node) => {
+    if (node.nodeType === 3) {
+      const t = (node.nodeValue || '').trim();
+      if (t) out.push(t);
+      return;
+    }
+    if (node.nodeType !== 1 || skip.has(node)) return;
+    const tag = node.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return;
+    const block = !/^(inline|inline-block|contents)$/.test(style.display);
+    if (block) out.push('\n');
+    for (const child of node.childNodes) walk(child);
+    if (node.shadowRoot) for (const child of node.shadowRoot.childNodes) walk(child);
+    if (block) out.push('\n');
+  };
+  walk(root);
+  return out.join(' ').replace(/\s*\n\s*/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+})()`, string(withinJSON), string(ignoreJSON))
+	raw, err := p.p.Evaluate(ctx, expr)
+	if err != nil {
+		return "", wrapErr(err)
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return "", fmt.Errorf("stagehand: 解析作用域文本失败: %w", err)
+	}
+	return text, nil
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func strPtr(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
+}
+
+func (p *page) Screenshot(ctx context.Context, fullPage bool) ([]byte, error) {
+	out, err := p.p.Screenshot(ctx, &sh.ScreenshotOptions{FullPage: &fullPage})
+	return out, wrapErr(err)
+}
+
+// PDF 走 Chrome 打印管线导出当前文档；比整页长截图更适合做交付物。
+func (p *page) PDF(ctx context.Context, opts browser.PDFOptions) ([]byte, error) {
+	out, err := p.p.PDF(ctx, &sh.PagePDFOptions{
+		Landscape:       &opts.Landscape,
+		PrintBackground: &opts.PrintBackground,
+		PageRanges:      strPtr(opts.PageRanges),
+	})
+	return out, wrapErr(err)
+}
+
+// WaitForLoad 等页面进入某个加载状态。
+func (p *page) WaitForLoad(ctx context.Context, state string, timeout time.Duration) error {
+	var st sh.LoadState
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "", "load":
+		st = sh.LoadStateLoad
+	case "domcontentloaded", "dom", "interactive":
+		st = sh.LoadStateDOMContentLoaded
+	case "networkidle", "idle":
+		st = sh.LoadStateNetworkIdle
+	default:
+		return fmt.Errorf("waitForLoad: 不支持的状态 %q（load/domcontentloaded/networkidle）", state)
+	}
+	var ms *int
+	if timeout > 0 {
+		v := int(timeout / time.Millisecond)
+		ms = &v
+	}
+	return wrapErr(p.p.WaitForLoadState(ctx, st, ms))
+}
+
+// WaitForFunction 在页面里轮询一段 JS 表达式，直到它返回真值。
+//
+// 轮询发生在浏览器内，导航后会自动恢复；比“固定 sleep 再截图”可靠得多。
+func (p *page) WaitForFunction(ctx context.Context, expression string, timeout time.Duration) error {
+	opts := &sh.PageWaitForFunctionOptions{}
+	if timeout > 0 {
+		v := int(timeout / time.Millisecond)
+		opts.Timeout = &v
+	}
+	_, err := p.p.WaitForFunction(ctx, strings.TrimSpace(expression), opts)
+	return wrapErr(err)
+}
+
+// SetFiles 给 <input type=file> 挂上本地文件。
+func (p *page) SetFiles(ctx context.Context, selector string, paths []string, timeout time.Duration) error {
+	files := make([]sh.FileInput, 0, len(paths))
+	for _, path := range paths {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		files = append(files, sh.FilePath(path))
+	}
+	loc := p.p.Locator(browser.NormalizeSelector(selector))
+	return wrapErr(loc.SetInputFiles(ctx, files, locatorOpts(timeout)...))
+}
+
+func (p *page) Close(ctx context.Context) error { return wrapErr(p.p.Close(ctx)) }
+
+func toVariables(in map[string]string) sh.Variables {
+	out := make(sh.Variables, len(in))
+	for k, v := range in {
+		out[k] = sh.PrimitiveVariable(sh.StringVariable(v))
+	}
+	return out
+}
+
+func fromActions(actions []sh.Action) []browser.ObserveAction {
+	out := make([]browser.ObserveAction, 0, len(actions))
+	for _, a := range actions {
+		method := ""
+		if a.Method != nil {
+			method = *a.Method
+		}
+		out = append(out, browser.ObserveAction{
+			Selector:    a.Selector,
+			Description: a.Description,
+			Method:      method,
+			Arguments:   a.Arguments,
+		})
+	}
+	return out
+}
+
+func fromResultUsage(u sh.StagehandResultUsage) llm.Usage {
+	return llm.Usage{
+		PromptTokens:     u.InputTokens,
+		CompletionTokens: u.OutputTokens,
+		TotalTokens:      u.InputTokens + u.OutputTokens,
+		CacheReadTokens:  u.CachedInputTokens,
+		ReasoningTokens:  u.ReasoningTokens,
+	}
+}

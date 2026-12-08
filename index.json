@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-08T09:10:00Z",
+  "plugins": [
+    {
+      "id": "browser",
+      "name": "浏览器自动化",
+      "summary": "把 Chrome 交给 Agent：导航、点击、填表、录制与回放流程。",
+      "publisher": "goagent",
+      "repo": "lulumeng0217-max/PlugsManager",
+      "homepage": "https://github.com/lulumeng0217-max/PlugsManager",
+      "tags": ["browser", "automation", "chrome"],
+      "latest": "1.0.0",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "releasedAt": "2026-12-08T08:40:00Z",
+          "protocol": 1,
+          "entrypoint": "bin/plugin-browser.exe",
+          "inject": ["tools", "llm"],
+          "injectOptional": ["fsscope", "prompt", "subagents"],
+          "notes": "首个市场版本：需要宿主提供 llm 服务。",
+          "assets": {
+            "windows/amd64": {
+              "url": "https://raw.githubusercontent.com/lulumeng0217-max/PlugsManager/main/dist/browser-1.0.0-windows-amd64.zip",
+              "size": 6617437,
+              "sha256": "a5026704c06077baf044b6e84ceb06024ca20c3a93f6deba898b5862f3268cc3",
+              "sig": "n3mer5PjosS9X8URSPxoD+2/3pOcheJNpLOwwZy9VRiE/T4aBPUz0Ja3v814QT2kEJSI9k+/Q86HPe2jlh6VAw=="
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "desktop",
+      "name": "桌面窗口",
+      "summary": "在桌面壳里打开 / 关闭子窗口（open_window、close_window）。",
+      "publisher": "goagent",
+      "repo": "lulumeng0217-max/PlugsManager",
+      "homepage": "https://github.com/lulumeng0217-max/PlugsManager",
+      "tags": ["desktop", "window"],
+      "latest": "1.0.0",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "releasedAt": "2026-12-08T08:40:00Z",
+          "protocol": 1,
+          "entrypoint": "bin/plugin-desktop.exe",
+          "inject": ["tools"],
+          "notes": "首个市场版本：仅在桌面壳里提供窗口工具。",
+          "assets": {
+            "windows/amd64": {
+              "url": "https://raw.githubusercontent.com/lulumeng0217-max/PlugsManager/main/dist/desktop-1.0.0-windows-amd64.zip",
+              "size": 4361879,
+              "sha256": "28395a3977a972c230fa5b0d7bbea8ee1e38133cdd53be95168572a489e4da70",
+              "sig": "h0y4X9dp6tYNyW1l33ZcevjVRnCRj8gpVcj4pglBhPlAh0xDjq+u0VnMysbvp/JR75awQtMc7RaP9sJtumOFCQ=="
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

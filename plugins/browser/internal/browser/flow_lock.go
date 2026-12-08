@@ -1,0 +1,261 @@
+package browser
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// flowLock 是机器学到的「怎么做」：每个 step 一组实测动作 + 页面指纹。
+// 作者改 flow 时 lock 不跟着改；页面改版时重新学习即可，diff 只落在 lock。
+type flowLock struct {
+	Version   int                      `json:"version"`
+	UpdatedAt string                   `json:"updatedAt,omitempty"`
+	Entries   map[string]flowLockEntry `json:"entries"`
+}
+
+type flowLockEntry struct {
+	IntentHash  string          `json:"intentHash"`
+	Actions     []ObserveAction `json:"actions"`
+	Fingerprint flowFingerprint `json:"fingerprint"`
+	VerifiedAt  string          `json:"verifiedAt,omitempty"`
+	Runs        int             `json:"runs,omitempty"`
+	Fails       int             `json:"fails,omitempty"`
+	Source      string          `json:"source,omitempty"`
+}
+
+var flowLockMu sync.Mutex
+
+// LockPath 由 flow 文件路径推导：x.flow.json -> x.lock.json。
+func LockPath(flowPath string) string {
+	base := strings.TrimSuffix(flowPath, ".flow.json")
+	if base == flowPath {
+		base = strings.TrimSuffix(flowPath, ".json")
+	}
+	return base + ".lock.json"
+}
+
+func LoadLock(path string) (*flowLock, error) {
+	raw, err := readFileNoBOM(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &flowLock{Version: 1, Entries: map[string]flowLockEntry{}}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("flow: 读取 lock: %w", err)
+	}
+	var l flowLock
+	if err := json.Unmarshal(raw, &l); err != nil {
+		return nil, fmt.Errorf("flow: 解析 lock %s: %w", path, err)
+	}
+	if l.Entries == nil {
+		l.Entries = map[string]flowLockEntry{}
+	}
+	l.Version = 1
+	return &l, nil
+}
+
+// SaveLock 原子写入：临时文件 + rename；同进程内按文件串行。
+func SaveLock(path string, l *flowLock) error {
+	if l == nil {
+		return nil
+	}
+	flowLockMu.Lock()
+	defer flowLockMu.Unlock()
+
+	l.Version = 1
+	l.UpdatedAt = time.Now().Format(time.RFC3339)
+	raw, err := json.MarshalIndent(l, "", "  ")
+	if err != nil {
+		return fmt.Errorf("flow: 序列化 lock: %w", err)
+	}
+	return writeFileAtomic(path, raw)
+}
+
+func writeFileAtomic(path string, raw []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpName)
+	}()
+	if _, err := tmp.Write(append(raw, '\n')); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// Apply 返回可回放的动作；intent 或页面指纹不一致时视为未命中。
+func (l *flowLock) Apply(st FlowStep, fp flowFingerprint) ([]ObserveAction, bool) {
+	if l == nil || len(l.Entries) == 0 {
+		return nil, false
+	}
+	e, ok := l.Entries[st.ID]
+	if !ok || len(e.Actions) == 0 {
+		return nil, false
+	}
+	if e.IntentHash != intentHash(st) {
+		return nil, false
+	}
+	if e.Fingerprint.Host != fp.Host || e.Fingerprint.Path != fp.Path {
+		return nil, false
+	}
+	return e.Actions, true
+}
+
+// Learn 记录一次成功执行：authored = 按 flow 里的 selector 直接跑通；
+// fallback-act = selector 失效后由 act 学出来的新动作序列。
+func (l *flowLock) Learn(st FlowStep, fp flowFingerprint, actions []ObserveAction, source string) {
+	if l == nil || len(actions) == 0 {
+		return
+	}
+	if l.Entries == nil {
+		l.Entries = map[string]flowLockEntry{}
+	}
+	e := l.Entries[st.ID]
+	e.IntentHash = intentHash(st)
+	e.Actions = actions
+	e.Fingerprint = fp
+	e.VerifiedAt = time.Now().Format(time.RFC3339)
+	e.Runs++
+	e.Fails = 0
+	e.Source = source
+	l.Entries[st.ID] = e
+}
+
+// NoteFailure 在回放失败时累计；连续两次就丢掉条目，回到 fallback。
+func (l *flowLock) NoteFailure(st FlowStep) {
+	if l == nil {
+		return
+	}
+	e, ok := l.Entries[st.ID]
+	if !ok {
+		return
+	}
+	e.Fails++
+	if e.Fails >= 2 {
+		delete(l.Entries, st.ID)
+		return
+	}
+	l.Entries[st.ID] = e
+}
+
+// SortEntries 保证 lock 文件 diff 稳定（按 step id 排序由 MarshalIndent 的 map 顺序决定，
+// Go 会按键排序编码，所以这里只需要返回有序 key 供调试/日志）。
+func (l *flowLock) SortedIDs() []string {
+	out := make([]string, 0, len(l.Entries))
+	for id := range l.Entries {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ── extract 结果缓存：键包含 URL + 标题 + instruction + schema ──
+
+type flowExtractCache struct {
+	Version int                        `json:"version"`
+	Entries map[string]json.RawMessage `json:"entries"`
+}
+
+func LoadExtractCache(path string) *flowExtractCache {
+	c := &flowExtractCache{Version: 1, Entries: map[string]json.RawMessage{}}
+	raw, err := readFileNoBOM(path)
+	if err != nil {
+		return c
+	}
+	if err := json.Unmarshal(raw, c); err != nil || c.Entries == nil {
+		return &flowExtractCache{Version: 1, Entries: map[string]json.RawMessage{}}
+	}
+	c.Version = 1
+	return c
+}
+
+func (c *flowExtractCache) Get(key string) (json.RawMessage, bool) {
+	if c == nil {
+		return nil, false
+	}
+	v, ok := c.Entries[key]
+	return v, ok
+}
+
+func (c *flowExtractCache) Set(key string, value json.RawMessage) {
+	if c == nil || len(value) == 0 {
+		return
+	}
+	if c.Entries == nil {
+		c.Entries = map[string]json.RawMessage{}
+	}
+	c.Entries[key] = value
+}
+
+func extractCacheKey(rawURL, title, instruction, extra string, schema json.RawMessage) string {
+	sum := sha256.Sum256(append([]byte(rawURL+"\n"+title+"\n"+instruction+"\n"+extra+"\n"), schema...))
+	return hex.EncodeToString(sum[:])
+}
+
+// ── run 记录：一行一次 run，方便按日期对比 ────────────────
+
+type flowRunRecord struct {
+	Time       string           `json:"time"`
+	Flow       string           `json:"flow"`
+	Hash       string           `json:"hash,omitempty"`
+	Slot       int              `json:"slot"`
+	OK         bool             `json:"ok"`
+	MS         int64            `json:"ms"`
+	Tokens     int              `json:"tokens"`
+	FailedStep string           `json:"failedStep,omitempty"`
+	Error      string           `json:"error,omitempty"`
+	Steps      []FlowStepResult `json:"steps"`
+}
+
+var flowRunMu sync.Mutex
+
+func appendFlowRun(dir string, rec flowRunRecord) error {
+	if dir == "" {
+		return nil
+	}
+	flowRunMu.Lock()
+	defer flowRunMu.Unlock()
+
+	path := filepath.Join(dir, "runs", time.Now().Format("2006-01-02")+".jsonl")
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(raw, '\n'))
+	return err
+}
+
+func flowHash(f *Flow) string {
+	raw, err := json.Marshal(f)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}

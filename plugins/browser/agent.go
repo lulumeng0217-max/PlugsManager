@@ -1,0 +1,48 @@
+package main
+
+// 本文件声明 browser 插件贡献的子 Agent:用户在输入框 @browser,或在对话里让模型
+// dispatch_agent 派发,都会得到一个只拿得到 browser_* 工具的独立上下文。
+//
+// 为什么是子 Agent 而不是让主 Agent 直接调工具:多步网页操作会产生大量 observe /
+// act / screenshot 快照,放在主上下文里会迅速挤掉真正要做的任务;子 Agent 只回最终报告。
+// 提示词放在 agent.md,因为它必须自包含:子 Agent 的系统提示词由 Definition.Prompt 替换,
+// 不会带上宿主给主 Agent 的插件说明段。
+
+import (
+	_ "embed"
+
+	"goagent/plugins/sdk"
+)
+
+//go:embed agent.md
+var browserAgentPrompt string
+
+// browserAgentTools 是子 Agent 的白名单,与 Manager.Register 登记的 browser_* 工具一致。
+// 白名单在登记时只校验「已存在的工具」;browser 被 browser.json 关掉时工具不存在,
+// 但那时 setup 也不会提供这个 Agent(见 plugin.setup)。
+var browserAgentTools = []string{
+	"browser_open",
+	"browser_tabs",
+	"browser_act",
+	"browser_observe",
+	"browser_extract",
+	"browser_screenshot",
+	"browser_close",
+	"browser_flow",
+	"browser_flow_batch",
+	"browser_flow_record",
+}
+
+// browserAgent 是插件向宿主声明的子 Agent 定义。MaxTurns 留出多步操作与重试的余量,
+// 但低于宿主默认的 200,避免一个跑偏的任务无限点击。
+func browserAgent() sdk.Agent {
+	return sdk.Agent{
+		Name: "browser",
+		Description: "Drives a real Chrome window to complete multi-step web tasks: open pages, click and fill forms, " +
+			"extract data, and run or record saved browser flows. Use it for CMS or back-office automation so page " +
+			"snapshots and retries stay out of the main context.",
+		Tools:    browserAgentTools,
+		Prompt:   browserAgentPrompt,
+		MaxTurns: 60,
+	}
+}

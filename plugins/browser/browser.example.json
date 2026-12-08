@@ -1,0 +1,27 @@
+{
+  "enabled": true,
+  "executablePath": "",
+  "headless": false,
+  "userDataDir": "",
+  "preserveUserDataDir": true,
+  "downloadsDir": "",
+  "acceptDownloads": true,
+  "idleTimeout": "15m",
+  "maxPages": 8,
+  "maxBrowsers": 3,
+  "profileRoot": "",
+  "flowsDir": "flows",
+  "flowTimeout": "10m",
+  "allowedDomains": [],
+  "allowPrivateNetworks": false,
+  "domSettleTimeout": "3s",
+  "actTimeout": "3m",
+  "maxExtractChars": 200000,
+  "screenshotToModel": true,
+  // Stagehand(browser_act / observe / extract)用的模型,填模型目录(llm.json)里的 CatalogID。
+  // 不写 = 跟随发起调用的 Agent 当前的模型(推荐);环境变量 AIAGENT_BROWSER_MODEL 优先级最高。
+  // 想固定成某个模型时,取消下面其中一行的注释(只留一行),改完重启 goagent:
+  // "model": "magpie/auto/auto",
+  // "model": "magpie/kiro/grok-4.7",
+  "args": []
+}

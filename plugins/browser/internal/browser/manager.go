@@ -1,0 +1,896 @@
+package browser
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"goagent/agent"
+)
+
+// 页表相关错误；工具层会映射成 not_found / invalid_args / internal。
+var (
+	ErrClosed       = errors.New("browser: manager closed")
+	ErrPageNotFound = errors.New("browser: page not found")
+	ErrPageClosed   = errors.New("browser: page closed")
+	ErrTooManyPages = errors.New("browser: too many pages")
+
+	// ErrInvalidSlot 表示请求的浏览器槽位不在 1..MaxBrowsers 内。
+	ErrInvalidSlot = errors.New("browser: invalid slot")
+	// ErrTooManyBrowsers 表示本任务已开满 MaxBrowsers 个槽位。
+	ErrTooManyBrowsers = errors.New("browser: too many browsers")
+
+	// ErrRuntimeGone 表示底层浏览器已经不存在，而不是这一次操作失败。
+	// 典型场景是用户手动关掉了 Chrome 窗口：驱动会把 CDP 连接断开包装成它，
+	// Manager 收到后丢弃这个运行时，下一次调用重新拉起一个浏览器，
+	// 而不是一直对着死连接报 "CDP connection closed"。
+	ErrRuntimeGone = errors.New("browser: runtime gone")
+)
+
+// Manager 按「任务会话 + 槽位」持有浏览器运行时，并按 page_id 管理页面。
+//
+// 生命周期：
+//   - 第一次 browser_* 调用时才 Launch，懒启动；
+//   - 同一会话的同一槽位共享一个 Chrome；不同槽位是独立进程、独立 profile；
+//   - 空闲超过 IdleTimeout 自动关闭；
+//   - 浏览器被用户手动关掉（或进程崩溃）时，下一次调用会自动丢弃死连接并重新 Launch；
+//   - Close 关闭全部运行时。
+type Manager struct {
+	cfg    Config
+	deps   Deps
+	logger *slog.Logger
+	policy *Policy
+	now    func() time.Time
+
+	launchMu sync.Mutex
+	mu       sync.Mutex
+	runtimes map[string]*userRuntime
+	// sessionSlots 记录每个会话最近使用的槽位：工具省略 page_id 时按它定位。
+	sessionSlots map[string]int
+	closed       bool
+
+	stopReaper chan struct{}
+	reaperDone chan struct{}
+}
+
+type userRuntime struct {
+	// key 是 Chrome profile 目录（工作区 + 槽位）：同一个 profile 只能有一个 Chrome 进程，
+	// 所以同一工作区的会话 / 子 Agent 共用这一个浏览器（共享登录态），标签页按会话隔离。
+	key       string
+	workspace string
+	slot      int
+	rt        Runtime
+	lastUsed  time.Time
+	inflight  int
+
+	pages map[string]*pageState
+	order []string
+	// active 是每个会话各自的活跃标签（会话 → page id）。
+	active map[string]string
+	// gate 串行化这个浏览器上的模型层动作，让 Stagehand 回调能找回调用方（见 model_gate.go）。
+	gate *modelGate
+}
+
+// visibleTo 报告页面对会话是否可见：自己的标签，或还没有归属的标签（用户手动开的）。
+func (ps *pageState) visibleTo(session string) bool {
+	return ps.sessionID == "" || ps.sessionID == session
+}
+
+type pageState struct {
+	mu    sync.Mutex
+	page  Page
+	label string
+	// sessionID 是标签的归属会话；空 = 无归属（浏览器初始页之外、用户手动开的标签），
+	// 第一个用到它的会话认领。
+	sessionID string
+	slot      int
+	closed    bool
+}
+
+// PageHandle 是一次已加锁的页面访问。调用方必须 defer handle.Release()。
+type PageHandle struct {
+	ID    string
+	Label string
+	Slot  int
+
+	m       *Manager
+	ur      *userRuntime
+	ps      *pageState
+	session string
+}
+
+// Page 返回底层驱动页面；调用期间已持有该页面的锁。
+// 模型层方法（Act / Observe / Extract）会先独占这个浏览器的模型 gate。
+func (h *PageHandle) Page() Page {
+	if h.ur == nil || h.ur.gate == nil {
+		return h.ps.page
+	}
+	return gatedPage{Page: h.ps.page, gate: h.ur.gate}
+}
+
+// Release 解锁页面并归还运行时引用。
+func (h *PageHandle) Release() {
+	if h == nil || h.ps == nil {
+		return
+	}
+	h.ps.mu.Unlock()
+	h.m.release(h.ur)
+}
+
+// PageInfo 是 browser_tabs(list) 的展示结构。
+type PageInfo struct {
+	ID     string `json:"id"`
+	URL    string `json:"url,omitempty"`
+	Title  string `json:"title,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Slot   int    `json:"slot"`
+	Active bool   `json:"active"`
+	Closed bool   `json:"closed,omitempty"`
+}
+
+// New 创建 Manager。cfg 会先补齐默认值。
+func New(cfg Config, deps Deps) (*Manager, error) {
+	cfg = cfg.withDefaults()
+	if !cfg.Enabled {
+		return nil, errors.New("browser: disabled")
+	}
+	if deps.Driver == nil {
+		return nil, errors.New("browser: nil driver")
+	}
+	// flowsDir 统一转绝对路径：默认值 "flows" 是相对进程工作目录的，工具结果里
+	// 直接回填这个相对路径会让模型以为它在工作区里（实际落在 userData/flows）。
+	if abs, err := filepath.Abs(cfg.FlowsDir); err == nil {
+		cfg.FlowsDir = abs
+	}
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	m := &Manager{
+		cfg:          cfg,
+		deps:         deps,
+		logger:       logger,
+		policy:       NewPolicy(cfg.AllowedDomains, !cfg.AllowPrivateNetworks),
+		now:          time.Now,
+		runtimes:     make(map[string]*userRuntime),
+		sessionSlots: make(map[string]int),
+		stopReaper:   make(chan struct{}),
+		reaperDone:   make(chan struct{}),
+	}
+	if deps.Clock != nil {
+		m.now = deps.Clock
+	}
+	if cfg.IdleTimeout > 0 {
+		go m.reapIdle()
+	} else {
+		close(m.reaperDone)
+	}
+	return m, nil
+}
+
+// Config 返回补齐默认值后的配置，供组合根记录日志。
+func (m *Manager) Config() Config { return m.cfg }
+
+// Policy 返回 URL 策略，工具层复用同一个实例。
+func (m *Manager) policyCheck(raw string) error { return m.policy.Check(raw) }
+
+// launchConfig 生成某个槽位的启动参数：profile 目录按任务工作区 + 槽位解析，并确保目录存在。
+// gate 是这个浏览器的模型 gate：Generate 回调经它找回当前调用方。
+func (m *Manager) launchConfig(scope agent.RequestScope, slot int, gate *modelGate) LaunchConfig {
+	// Chrome 会照常启动，但相对 --user-data-dir 不会创建 profile，也不会监听
+	// 调试端口，Stagehand 只能等到超时（报“wait for Chrome debugging port”）。
+	// 工作区、profileRoot、userDataDir 都可能是相对路径，这里统一转成绝对路径。
+	profileDir := absolutePath(m.cfg.ProfileDir(scope.WorkspaceDir, slot))
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		m.logger.Warn("创建浏览器 profile 目录失败", "slot", slot, "dir", profileDir, "err", err)
+	}
+	return LaunchConfig{
+		ExecutablePath:      m.cfg.ExecutablePath,
+		Headless:            m.cfg.Headless,
+		UserDataDir:         profileDir,
+		PreserveUserDataDir: m.cfg.PreserveUserDataDir,
+		DownloadsDir:        absolutePath(m.cfg.DownloadsDir),
+		AcceptDownloads:     m.cfg.AcceptDownloads,
+		Args:                m.cfg.Args,
+		DOMSettleTimeout:    m.cfg.DOMSettleTimeout.D(),
+		MaxExtractChars:     m.cfg.MaxExtractChars,
+		Generate:            gate.generate(m.deps.Generate),
+	}
+}
+
+// absolutePath 尽量把路径转成绝对路径；空串保持空串，失败时原样返回。
+func absolutePath(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	return abs
+}
+
+func sessionKey(scope agent.RequestScope) string {
+	if scope.SessionID != "" {
+		return scope.SessionID
+	}
+	return "local"
+}
+
+// runtimeKey 是运行时表的键：Chrome profile 目录的绝对路径。
+func (m *Manager) runtimeKey(scope agent.RequestScope, slot int) string {
+	return absolutePath(m.cfg.ProfileDir(scope.WorkspaceDir, slot))
+}
+
+// workspaceKey 是 MaxBrowsers 计数与页面查找的范围：同一个 profile 根目录。
+func (m *Manager) workspaceKey(scope agent.RequestScope) string {
+	return absolutePath(m.cfg.profileBase(scope.WorkspaceDir))
+}
+
+// isActive 报告 handle 指向的页面是不是它所属会话的活跃标签。
+func (m *Manager) isActive(h *PageHandle) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return h.ur.active[h.session] == h.ID
+}
+
+// pickActive 在会话可见的标签里挑第一个没关的作为活跃标签；调用方持有 m.mu。
+func (ur *userRuntime) pickActive(session string) {
+	delete(ur.active, session)
+	for _, id := range ur.order {
+		if ps, ok := ur.pages[id]; ok && !ps.closed && ps.sessionID == session {
+			ur.active[session] = id
+			return
+		}
+	}
+}
+
+// normalizeSlot 把 0 视为默认槽位 1。
+func normalizeSlot(slot int) int {
+	if slot <= 0 {
+		return 1
+	}
+	return slot
+}
+
+func (m *Manager) checkSlot(slot int) error {
+	if slot < 1 || slot > m.cfg.MaxBrowsers {
+		return fmt.Errorf("%w: %d（范围 1..%d）", ErrInvalidSlot, slot, m.cfg.MaxBrowsers)
+	}
+	return nil
+}
+
+// acquireRuntime 取「工作区 + 槽位」对应的浏览器；没有就懒启动。
+// 同一工作区最多 MaxBrowsers 个槽位，同工作区的会话共用。
+func (m *Manager) acquireRuntime(ctx context.Context, scope agent.RequestScope, slot int) (*userRuntime, error) {
+	slot = normalizeSlot(slot)
+	if err := m.checkSlot(slot); err != nil {
+		return nil, err
+	}
+	key := m.runtimeKey(scope, slot)
+	workspace := m.workspaceKey(scope)
+	session := sessionKey(scope)
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if ur, ok := m.runtimes[key]; ok {
+		ur.inflight++
+		ur.lastUsed = m.now()
+		m.sessionSlots[session] = slot
+		m.mu.Unlock()
+		return ur, nil
+	}
+	m.mu.Unlock()
+
+	// 串行化启动，避免并发触发多个 Chrome。
+	m.launchMu.Lock()
+	defer m.launchMu.Unlock()
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if ur, ok := m.runtimes[key]; ok {
+		ur.inflight++
+		ur.lastUsed = m.now()
+		m.sessionSlots[session] = slot
+		m.mu.Unlock()
+		return ur, nil
+	}
+	count := 0
+	for _, ur := range m.runtimes {
+		if ur.workspace == workspace {
+			count++
+		}
+	}
+	if count >= m.cfg.MaxBrowsers {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: 已开 %d 个，上限 %d", ErrTooManyBrowsers, count, m.cfg.MaxBrowsers)
+	}
+	m.mu.Unlock()
+
+	gate := &modelGate{}
+	rt, err := m.deps.Driver.Launch(ctx, m.launchConfig(scope, slot, gate))
+	if err != nil {
+		return nil, fmt.Errorf("browser: launch: %w", err)
+	}
+
+	ur := &userRuntime{
+		key:       key,
+		workspace: workspace,
+		slot:      slot,
+		rt:        rt,
+		lastUsed:  m.now(),
+		pages:     make(map[string]*pageState),
+		active:    make(map[string]string),
+		gate:      gate,
+	}
+	// 初始页面来自驱动；Stagehand 初始化后通常已有一个空白页。
+	if pages, err := rt.Pages(ctx); err == nil {
+		for _, p := range pages {
+			if p == nil {
+				continue
+			}
+			id := p.ID()
+			if id == "" {
+				continue
+			}
+			ur.pages[id] = &pageState{page: p, slot: slot}
+			ur.order = append(ur.order, id)
+		}
+	}
+	// 启动它的会话认领浏览器自带的初始页（通常是一个空白页），其余初始页无归属。
+	activeID := ""
+	if active, err := rt.ActivePage(ctx); err == nil && active != nil {
+		activeID = active.ID()
+	}
+	if _, ok := ur.pages[activeID]; !ok && len(ur.order) > 0 {
+		activeID = ur.order[0]
+	}
+	if ps, ok := ur.pages[activeID]; ok {
+		ps.sessionID = session
+		ur.active[session] = activeID
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = rt.Close(context.WithoutCancel(ctx))
+		return nil, ErrClosed
+	}
+	ur.inflight = 1
+	m.runtimes[key] = ur
+	m.sessionSlots[session] = slot
+	m.mu.Unlock()
+
+	m.logger.Info("浏览器已启动", "workspace", workspace, "session", session, "slot", slot, "pages", len(ur.order), "headless", m.cfg.Headless)
+	return ur, nil
+}
+
+func (m *Manager) release(ur *userRuntime) {
+	if ur == nil {
+		return
+	}
+	m.mu.Lock()
+	ur.inflight--
+	ur.lastUsed = m.now()
+	m.mu.Unlock()
+}
+
+// runtimeWithPages 取用户运行时并把页表同步到驱动的实时状态。
+//
+// 同步也是一次廉价的探活：如果探活发现浏览器已经没了（用户手动关了窗口、
+// Chrome 崩溃），就丢掉这个死运行时并重新启动一次，让当前这次工具调用
+// 直接落到新浏览器上，而不是把 CDP 断连错误甩给模型。
+func (m *Manager) runtimeWithPages(ctx context.Context, scope agent.RequestScope, slot int) (*userRuntime, error) {
+	ur, err := m.acquireRuntime(ctx, scope, slot)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.syncPages(ctx, ur); err != nil {
+		m.release(ur)
+		if !errors.Is(err, ErrRuntimeGone) {
+			return nil, err
+		}
+		m.dropRuntime(ur)
+		ur, err = m.acquireRuntime(ctx, scope, slot)
+		if err != nil {
+			return nil, err
+		}
+		if err := m.syncPages(ctx, ur); err != nil {
+			m.release(ur)
+			return nil, err
+		}
+	}
+	return ur, nil
+}
+
+// dropRuntime 把失联的运行时从表里摘掉（如果它还是当前那个），并尽量释放底层资源。
+// 摘掉之后 acquireRuntime 会重新 Launch。
+func (m *Manager) dropRuntime(ur *userRuntime) {
+	if ur == nil {
+		return
+	}
+	m.mu.Lock()
+	if cur, ok := m.runtimes[ur.key]; ok && cur == ur {
+		delete(m.runtimes, ur.key)
+	}
+	m.mu.Unlock()
+
+	m.logger.Info("浏览器已失联，下次调用将重新启动", "workspace", ur.workspace, "slot", ur.slot)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = ur.rt.Close(ctx)
+}
+
+// syncPages 把驱动侧的实时页面同步进页表：补上新标签，标记用户手动关掉的标签。
+// 浏览器已经不存在时返回包装了 ErrRuntimeGone 的错误。
+func (m *Manager) syncPages(ctx context.Context, ur *userRuntime) error {
+	pages, err := ur.rt.Pages(ctx)
+	if err != nil {
+		return err
+	}
+	live := make(map[string]Page, len(pages))
+	for _, p := range pages {
+		if p != nil && p.ID() != "" {
+			live[p.ID()] = p
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, p := range live {
+		if _, ok := ur.pages[id]; ok {
+			// 保留已有包装：它的 ref 会由我们自己的导航调用更新。
+			// 这里替换会与正在执行的页面操作产生数据竞争。
+			continue
+		}
+		ur.pages[id] = &pageState{page: p, slot: ur.slot}
+		ur.order = append(ur.order, id)
+	}
+	for id, ps := range ur.pages {
+		if _, ok := live[id]; !ok {
+			ps.closed = true
+		}
+	}
+	for session, id := range ur.active {
+		if ps, ok := ur.pages[id]; !ok || ps.closed {
+			ur.pickActive(session)
+		}
+	}
+	return nil
+}
+
+// resolvePage 在会话可见的标签里找页面；调用方必须持有 m.mu。
+// ref 为空取会话的活跃标签（再退到它的第一个标签）；无归属的标签被用到时由该会话认领。
+func (m *Manager) resolvePage(ur *userRuntime, ref, session string) *pageState {
+	ps := m.findVisible(ur, ref, session)
+	if ps != nil && ps.sessionID == "" {
+		ps.sessionID = session
+	}
+	return ps
+}
+
+func (m *Manager) findVisible(ur *userRuntime, ref, session string) *pageState {
+	if ref == "" {
+		if ps, ok := ur.pages[ur.active[session]]; ok && !ps.closed && ps.visibleTo(session) {
+			return ps
+		}
+		// 隐式定位只落到自己的标签，不认领别人的 / 无归属的标签。
+		for _, id := range ur.order {
+			if ps, ok := ur.pages[id]; ok && !ps.closed && ps.sessionID == session {
+				return ps
+			}
+		}
+		return nil
+	}
+	if ps, ok := ur.pages[ref]; ok && !ps.closed && ps.visibleTo(session) {
+		return ps
+	}
+	for _, id := range ur.order {
+		if ps, ok := ur.pages[id]; ok && !ps.closed && ps.label == ref && ps.visibleTo(session) {
+			return ps
+		}
+	}
+	return nil
+}
+
+// AcquirePage 按 page_id / label / 当前会话最近槽位的活跃页取一个已加锁的页面。
+func (m *Manager) AcquirePage(ctx context.Context, scope agent.RequestScope, ref string) (*PageHandle, error) {
+	return m.AcquirePageIn(ctx, scope, ref, 0)
+}
+
+// AcquirePageIn 与 AcquirePage 相同，但 ref 为空时可以指定槽位；slot<=0 表示会话最近槽位。
+// ref 非空时按 page_id / label 跨槽位查找，slot 被忽略。
+func (m *Manager) AcquirePageIn(ctx context.Context, scope agent.RequestScope, ref string, slot int) (*PageHandle, error) {
+	if strings.TrimSpace(ref) != "" {
+		ur, ps, err := m.findPage(ctx, scope, ref)
+		if err != nil {
+			return nil, err
+		}
+		return m.lockPage(ur, ps, sessionKey(scope))
+	}
+
+	slot = m.resolveSlot(scope, slot)
+	ur, err := m.runtimeWithPages(ctx, scope, slot)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	ps := m.resolvePage(ur, "", sessionKey(scope))
+	m.mu.Unlock()
+	if ps == nil {
+		m.release(ur)
+		return nil, ErrPageNotFound
+	}
+	return m.lockPage(ur, ps, sessionKey(scope))
+}
+
+// lockPage 锁定页面并返回 handle；handle 的 Release 负责解锁和归还运行时引用。
+func (m *Manager) lockPage(ur *userRuntime, ps *pageState, session string) (*PageHandle, error) {
+	ps.mu.Lock()
+	if ps.closed {
+		ps.mu.Unlock()
+		m.release(ur)
+		return nil, ErrPageClosed
+	}
+	return &PageHandle{ID: ps.page.ID(), Label: ps.label, Slot: ps.slot, m: m, ur: ur, ps: ps, session: session}, nil
+}
+
+// findPage 在工作区的所有槽位里按 page_id / label 找本会话可见的页面，并顺带探活。
+func (m *Manager) findPage(ctx context.Context, scope agent.RequestScope, ref string) (*userRuntime, *pageState, error) {
+	session := sessionKey(scope)
+	for _, ur := range m.sessionRuntimes(scope) {
+		if err := m.syncPages(ctx, ur); err != nil {
+			if errors.Is(err, ErrRuntimeGone) {
+				m.dropRuntime(ur)
+				continue
+			}
+			return nil, nil, err
+		}
+		m.mu.Lock()
+		ps := m.resolvePage(ur, ref, session)
+		if ps != nil {
+			ur.inflight++
+			ur.lastUsed = m.now()
+			m.sessionSlots[session] = ur.slot
+		}
+		m.mu.Unlock()
+		if ps != nil {
+			return ur, ps, nil
+		}
+	}
+	return nil, nil, ErrPageNotFound
+}
+
+// sessionRuntimes 返回会话所在工作区所有槽位的运行时快照（同工作区的会话共用）。
+func (m *Manager) sessionRuntimes(scope agent.RequestScope) []*userRuntime {
+	workspace := m.workspaceKey(scope)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*userRuntime, 0, len(m.runtimes))
+	for _, ur := range m.runtimes {
+		if ur.workspace == workspace {
+			out = append(out, ur)
+		}
+	}
+	return out
+}
+
+// resolveSlot：显式槽位优先，否则用会话最近使用的槽位，最后回落到 1。
+func (m *Manager) resolveSlot(scope agent.RequestScope, slot int) int {
+	if slot > 0 {
+		return slot
+	}
+	m.mu.Lock()
+	s := m.sessionSlots[sessionKey(scope)]
+	m.mu.Unlock()
+	if s <= 0 {
+		return 1
+	}
+	return s
+}
+
+// NewPage 在当前会话最近槽位新建标签页并设为活跃。
+func (m *Manager) NewPage(ctx context.Context, scope agent.RequestScope, rawURL, label string) (*PageHandle, error) {
+	return m.NewPageIn(ctx, scope, rawURL, label, 0)
+}
+
+// NewPageIn 在指定槽位新建标签页并设为活跃。返回的 handle 已加锁，调用方必须 Release。
+func (m *Manager) NewPageIn(ctx context.Context, scope agent.RequestScope, rawURL, label string, slot int) (*PageHandle, error) {
+	slot = m.resolveSlot(scope, slot)
+	ur, err := m.runtimeWithPages(ctx, scope, slot)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	count := 0
+	for _, ps := range ur.pages {
+		if !ps.closed {
+			count++
+		}
+	}
+	if m.cfg.MaxPages > 0 && count >= m.cfg.MaxPages {
+		m.mu.Unlock()
+		m.release(ur)
+		return nil, fmt.Errorf("%w: limit %d", ErrTooManyPages, m.cfg.MaxPages)
+	}
+	m.mu.Unlock()
+
+	pg, err := ur.rt.NewPage(ctx, "")
+	if err != nil {
+		m.release(ur)
+		return nil, err
+	}
+	// 先建空白页再显式导航：Stagehand 的 context.new_page(url) 是否等待加载
+	// 取决于实现，显式 Goto 能保证返回时页面已经可读。
+	if rawURL != "" {
+		if gotoErr := pg.Goto(ctx, rawURL); gotoErr != nil {
+			_ = pg.Close(context.WithoutCancel(ctx))
+			m.release(ur)
+			return nil, gotoErr
+		}
+	}
+	session := sessionKey(scope)
+	ps := &pageState{page: pg, label: label, sessionID: session, slot: slot}
+
+	m.mu.Lock()
+	ur.pages[pg.ID()] = ps
+	ur.order = append(ur.order, pg.ID())
+	ur.active[session] = pg.ID()
+	m.sessionSlots[session] = slot
+	m.mu.Unlock()
+
+	ps.mu.Lock()
+	return &PageHandle{ID: pg.ID(), Label: label, Slot: slot, m: m, ur: ur, ps: ps, session: session}, nil
+}
+
+// SetActive 把指定页面设为活跃页（都走一次驱动，保证 Chrome 标签也切过去）。
+func (m *Manager) SetActive(ctx context.Context, scope agent.RequestScope, ref string) (PageInfo, error) {
+	h, err := m.AcquirePage(ctx, scope, ref)
+	if err != nil {
+		return PageInfo{}, err
+	}
+	defer h.Release()
+
+	if err := h.ur.rt.SetActivePage(ctx, h.Page()); err != nil {
+		return PageInfo{}, err
+	}
+	m.mu.Lock()
+	h.ur.active[h.session] = h.ID
+	m.sessionSlots[h.session] = h.ur.slot
+	m.mu.Unlock()
+
+	return m.pageInfo(ctx, h.ps, true), nil
+}
+
+// List 返回会话所有槽位的页面；会先从驱动同步一遍，用户手动开的标签也能看到。
+func (m *Manager) List(ctx context.Context, scope agent.RequestScope) ([]PageInfo, error) {
+	urs := m.sessionRuntimes(scope)
+	if len(urs) == 0 {
+		ur, err := m.runtimeWithPages(ctx, scope, 1)
+		if err != nil {
+			return nil, err
+		}
+		m.release(ur)
+		urs = m.sessionRuntimes(scope)
+	}
+	sort.Slice(urs, func(i, j int) bool { return urs[i].slot < urs[j].slot })
+
+	for _, ur := range urs {
+		if err := m.syncPages(ctx, ur); err != nil {
+			if errors.Is(err, ErrRuntimeGone) {
+				m.dropRuntime(ur)
+				continue
+			}
+			return nil, err
+		}
+	}
+	// 所有槽位都失联（用户全关了窗口）时重新拉起默认槽位，避免 list 静默返回空。
+	if len(m.sessionRuntimes(scope)) == 0 {
+		ur, err := m.runtimeWithPages(ctx, scope, 1)
+		if err != nil {
+			return nil, err
+		}
+		m.release(ur)
+		urs = m.sessionRuntimes(scope)
+	}
+
+	m.mu.Lock()
+	type entry struct {
+		ps     *pageState
+		active bool
+	}
+	session := sessionKey(scope)
+	entries := make([]entry, 0, 8)
+	for _, ur := range urs {
+		if cur, ok := m.runtimes[ur.key]; !ok || cur != ur {
+			continue
+		}
+		for _, id := range ur.order {
+			ps, ok := ur.pages[id]
+			// 只列本会话的标签与无归属标签；同工作区其他会话的标签不可见。
+			if !ok || ps.closed || !ps.visibleTo(session) {
+				continue
+			}
+			entries = append(entries, entry{ps: ps, active: id == ur.active[session]})
+		}
+	}
+	m.mu.Unlock()
+
+	out := make([]PageInfo, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, m.pageInfo(ctx, e.ps, e.active))
+	}
+	return out, nil
+}
+
+func (m *Manager) pageInfo(ctx context.Context, ps *pageState, active bool) PageInfo {
+	info := PageInfo{ID: ps.page.ID(), Label: ps.label, Slot: ps.slot, Active: active, Closed: ps.closed}
+	if url, err := ps.page.URL(ctx); err == nil {
+		info.URL = url
+	}
+	if title, err := ps.page.Title(ctx); err == nil {
+		info.Title = title
+	}
+	return info
+}
+
+// ClosePage 关闭指定（或活跃）页面。
+func (m *Manager) ClosePage(ctx context.Context, scope agent.RequestScope, ref string) (PageInfo, error) {
+	h, err := m.AcquirePage(ctx, scope, ref)
+	if err != nil {
+		return PageInfo{}, err
+	}
+	info := m.pageInfo(ctx, h.ps, false)
+	_ = h.Page().Close(ctx)
+
+	h.ps.closed = true
+	m.mu.Lock()
+	delete(h.ur.pages, h.ID)
+	for session, id := range h.ur.active {
+		if id == h.ID {
+			h.ur.pickActive(session)
+		}
+	}
+	m.mu.Unlock()
+
+	h.ps.mu.Unlock()
+	m.release(h.ur)
+	info.Closed = true
+	return info, nil
+}
+
+// CloseSession 关闭当前会话的所有标签。
+//
+// 浏览器由同工作区的会话共用：只有当其他会话在这个浏览器里已经没有标签、也没有在途调用时，
+// 才连浏览器一起关掉；否则只关本会话的标签，别人的页面和登录态不受影响。
+func (m *Manager) CloseSession(ctx context.Context, scope agent.RequestScope) error {
+	session := sessionKey(scope)
+	var (
+		closeRuntimes []*userRuntime
+		closePages    []*pageState
+	)
+
+	m.mu.Lock()
+	for key, ur := range m.runtimes {
+		if ur.workspace != m.workspaceKey(scope) {
+			continue
+		}
+		others := false
+		for id, ps := range ur.pages {
+			switch {
+			case ps.closed:
+			case ps.sessionID == session:
+				closePages = append(closePages, ps)
+				delete(ur.pages, id)
+			case ps.sessionID != "":
+				others = true
+			}
+		}
+		delete(ur.active, session)
+		// 在途调用只可能来自其他会话（本会话正在执行 browser_close）。
+		if !others && ur.inflight == 0 {
+			delete(m.runtimes, key)
+			closeRuntimes = append(closeRuntimes, ur)
+		}
+	}
+	delete(m.sessionSlots, session)
+	m.mu.Unlock()
+
+	var errs []error
+	shut := make(map[*pageState]bool)
+	for _, ur := range closeRuntimes {
+		m.logger.Info("关闭浏览器", "workspace", ur.workspace, "slot", ur.slot)
+		if err := ur.rt.Close(ctx); err != nil && !errors.Is(err, ErrRuntimeGone) {
+			errs = append(errs, fmt.Errorf("slot %d: %w", ur.slot, err))
+		}
+		for _, ps := range closePages {
+			if ps.slot == ur.slot {
+				shut[ps] = true
+			}
+		}
+	}
+	for _, ps := range closePages {
+		ps.mu.Lock()
+		if !shut[ps] {
+			_ = ps.page.Close(ctx)
+		}
+		ps.closed = true
+		ps.mu.Unlock()
+	}
+	return errors.Join(errs...)
+}
+
+// Close 关闭所有运行时。可重复调用。
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	runtimes := m.runtimes
+	m.runtimes = make(map[string]*userRuntime)
+	close(m.stopReaper)
+	m.mu.Unlock()
+
+	<-m.reaperDone
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var errs []error
+	for key, ur := range runtimes {
+		if err := ur.rt.Close(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", key, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// reapIdle 周期性关闭空闲运行时。
+func (m *Manager) reapIdle() {
+	defer close(m.reaperDone)
+	interval := m.cfg.IdleTimeout.D() / 4
+	if interval < time.Minute {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-m.stopReaper:
+			return
+		case <-ticker.C:
+			cutoff := m.now().Add(-m.cfg.IdleTimeout.D())
+			var due []*userRuntime
+			m.mu.Lock()
+			for key, ur := range m.runtimes {
+				if ur.inflight == 0 && ur.lastUsed.Before(cutoff) {
+					delete(m.runtimes, key)
+					due = append(due, ur)
+				}
+			}
+			m.mu.Unlock()
+			for _, ur := range due {
+				m.logger.Info("回收空闲浏览器", "workspace", ur.workspace, "slot", ur.slot)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				_ = ur.rt.Close(ctx)
+				cancel()
+			}
+		}
+	}
+}

@@ -1,0 +1,226 @@
+package browser
+
+import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"goagent/core/config"
+	"goagent/core/statedir"
+)
+
+// Config 是浏览器能力的启动配置，对应插件目录里的 browser.json（示例：browser.example.json）。
+type Config struct {
+	Enabled bool `json:"enabled"`
+
+	// ExecutablePath 为空时由驱动自动查找 Chrome；找不到 Chrome 会返回明确错误，
+	// 调用方可以用 Edge 的路径兜底（Stagehand 自身只自动找 Chrome）。
+	ExecutablePath string `json:"executablePath"`
+	Headless       bool   `json:"headless"`
+
+	// UserDataDir 是独立 profile，不碰用户日常 Chrome。
+	UserDataDir         string `json:"userDataDir"`
+	PreserveUserDataDir bool   `json:"preserveUserDataDir"`
+
+	DownloadsDir    string `json:"downloadsDir"`
+	AcceptDownloads bool   `json:"acceptDownloads"`
+
+	// MaxBrowsers 是同一任务最多可打开的本地 Chrome 数量（槽位 1..N）；<=0 使用默认 3。
+	// 每个槽位独立进程、独立 profile，cookie 互不影响。
+	MaxBrowsers int `json:"maxBrowsers"`
+	// ProfileRoot 是槽位 profile 的根目录；空表示落在用户缓存目录下按工作区分桶的
+	// 状态目录 browser/<slot>（不写进项目），工作区也未知时回落到用户缓存目录。
+	ProfileRoot string `json:"profileRoot"`
+
+	// FlowsDir 是 flow / lock / run 记录的根目录；空 = "flows"（相对当前目录）。
+	FlowsDir string `json:"flowsDir"`
+	// FlowTimeout 是单次 browser_flow 的上限；<=0 使用默认 10m。
+	FlowTimeout Duration `json:"flowTimeout"`
+
+	// IdleTimeout 是整浏览器空闲回收时间；<=0 使用默认 15m。
+	IdleTimeout Duration `json:"idleTimeout"`
+	// MaxPages 限制单个浏览器最多同时打开的标签数；<=0 使用默认 8。
+	MaxPages int `json:"maxPages"`
+
+	// AllowedDomains 非空时只允许这些域及其子域。
+	AllowedDomains []string `json:"allowedDomains"`
+	// AllowPrivateNetworks 默认 false：拒绝 localhost / 私网 IP / .local。
+	AllowPrivateNetworks bool `json:"allowPrivateNetworks"`
+
+	// DOMSettleTimeout 是 Stagehand 等待 DOM 稳定的时间。
+	DOMSettleTimeout Duration `json:"domSettleTimeout"`
+	// ActTimeout 是单次 browser_act 的默认预算。
+	ActTimeout Duration `json:"actTimeout"`
+	// MaxExtractChars 限制送入抽取模型的空间树文本长度；<=0 使用默认 200000。
+	MaxExtractChars int `json:"maxExtractChars"`
+	// ScreenshotToModel 控制截图是否回灌给模型（多模态输入）。
+	// nil 表示默认开启；模型不支持视觉时由 agent 层统一拦掉，不会产生成本。
+	ScreenshotToModel *bool `json:"screenshotToModel"`
+
+	// Args 追加给 Chrome 的启动参数。
+	Args []string `json:"args"`
+
+	// Model 是 Stagehand 使用的模型（CatalogID）。空表示沿用 goagent 默认模型；
+	// 该字段由组合根消费，browser 包本身不解析模型配置。
+	Model string `json:"model"`
+}
+
+// Duration 让 JSON 既能写 "15m"，也能写毫秒数字。
+type Duration time.Duration
+
+// D 返回标准库时长。
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// UnmarshalJSON 接受 "15m" / "1h30m" / 900000（毫秒）。
+func (d *Duration) UnmarshalJSON(data []byte) error {
+	if d == nil {
+		return fmt.Errorf("browser.Duration: nil receiver")
+	}
+	raw := strings.TrimSpace(string(data))
+	if raw == "" || raw == "null" {
+		*d = 0
+		return nil
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*d = 0
+			return nil
+		}
+		v, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("browser.Duration: %w", err)
+		}
+		*d = Duration(v)
+		return nil
+	}
+	var ms int64
+	if err := json.Unmarshal(data, &ms); err != nil {
+		return fmt.Errorf("browser.Duration: %w", err)
+	}
+	*d = Duration(time.Duration(ms) * time.Millisecond)
+	return nil
+}
+
+// MarshalJSON 输出成 "15m0s" 形式，便于人读。
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
+// DefaultConfig 返回补齐默认值、但 Enabled 仍为 false 的配置。
+// 组合根可以用它配合环境变量在没有配置文件时启用浏览器。
+func DefaultConfig() Config { return Config{}.withDefaults() }
+
+// FeedScreenshots 返回截图是否回灌模型，默认 true。
+// 真正的出网判断在 agent 层：模型不支持视觉时标记会被忽略。
+func (c Config) FeedScreenshots() bool {
+	if c.ScreenshotToModel == nil {
+		return true
+	}
+	return *c.ScreenshotToModel
+}
+
+// LoadConfig 读取并校验配置文件。文件允许 // 与 /* */ 注释(和 subagent.json 一致)。
+func LoadConfig(path string) (Config, error) {
+	raw, err := readFileNoBOM(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("browser: read config: %w", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(config.StripJSONComments(raw), &cfg); err != nil {
+		return Config{}, fmt.Errorf("browser: parse config %s: %w", path, err)
+	}
+	return cfg.withDefaults(), nil
+}
+
+func (c Config) withDefaults() Config {
+	if c.DownloadsDir == "" {
+		c.DownloadsDir = defaultDownloadsDir()
+	}
+	if c.MaxBrowsers <= 0 {
+		c.MaxBrowsers = 3
+	}
+	if c.FlowsDir == "" {
+		c.FlowsDir = "flows"
+	}
+	if c.FlowTimeout <= 0 {
+		c.FlowTimeout = Duration(10 * time.Minute)
+	}
+	if c.IdleTimeout <= 0 {
+		c.IdleTimeout = Duration(15 * time.Minute)
+	}
+	if c.MaxPages <= 0 {
+		c.MaxPages = 8
+	}
+	if c.DOMSettleTimeout <= 0 {
+		c.DOMSettleTimeout = Duration(3 * time.Second)
+	}
+	if c.ActTimeout <= 0 {
+		c.ActTimeout = Duration(3 * time.Minute)
+	}
+	if c.MaxExtractChars <= 0 {
+		c.MaxExtractChars = 200_000
+	}
+	if c.ScreenshotToModel == nil {
+		enabled := true
+		c.ScreenshotToModel = &enabled
+	}
+	return c
+}
+
+func defaultDownloadsDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, "Downloads", "GoAgent")
+	}
+	base, err := os.UserConfigDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "goagent", "browser", "downloads")
+}
+
+// ProfileDir 返回某个槽位的 Chrome profile 目录（槽位从 1 开始）。
+//
+// 查找顺序：
+//  1. ProfileRoot（显式根目录，跨任务复用登录态时用）
+//  2. UserDataDir（旧配置兼容，作为根目录）
+//  3. 用户缓存目录下按工作区分桶的状态目录（默认，profile 跟着工作区走，不写进项目）
+//  4. 用户缓存目录（CLI / 单测没有工作区时）
+func (c Config) ProfileDir(workspaceDir string, slot int) string {
+	return filepath.Join(c.profileBase(workspaceDir), strconv.Itoa(slot))
+}
+
+func (c Config) profileBase(workspaceDir string) string {
+	if c.ProfileRoot != "" {
+		return c.ProfileRoot
+	}
+	if c.UserDataDir != "" {
+		return c.UserDataDir
+	}
+	if workspaceDir != "" {
+		return statedir.Sub(workspaceDir, statedir.Browser)
+	}
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "goagent", "browser", "slots")
+}
+
+// Deps 是 Manager 的进程内依赖，全部由组合根注入。
+type Deps struct {
+	Driver   Driver
+	Generate GenerateFunc
+	Logger   *slog.Logger
+	// Clock 只用于测试空闲回收；nil 表示 time.Now。
+	Clock func() time.Time
+}
