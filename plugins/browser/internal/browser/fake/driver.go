@@ -47,6 +47,10 @@ type Driver struct {
 	launches []browser.LaunchConfig
 	// lastScope 是最近一次 Act / Observe 收到的作用域，用来断言 within/ignore 传到了驱动。
 	lastScope browser.Scope
+	// lastAct 是最近一次 Act 的完整入参，用来断言模板和 Variables 传到了驱动。
+	lastAct browser.ActRequest
+	// actCalls 统计模型层 Act 被调用的次数，用来证明缓存命中没有走模型。
+	actCalls int
 	// policy 记录 SetDomainPolicy 收到的域名策略（网络级）。
 	policyAllowed []string
 	policyBlocked []string
@@ -251,6 +255,8 @@ func (p *page) Goto(_ context.Context, rawURL string) error {
 func (p *page) Act(_ context.Context, req browser.ActRequest) (browser.ActOutcome, error) {
 	p.driver.mu.Lock()
 	p.driver.lastScope = req.Scope
+	p.driver.lastAct = req
+	p.driver.actCalls++
 	p.driver.mu.Unlock()
 	out := *p.driver.opt.Act
 	if out.Message == "" {
@@ -516,6 +522,20 @@ func (d *Driver) LastScope() browser.Scope {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.lastScope
+}
+
+// LastAct 返回最近一次 Act 的完整入参（instruction / variables / scope）。
+func (d *Driver) LastAct() browser.ActRequest {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastAct
+}
+
+// ActCalls 返回模型层 Act 被调用的次数。
+func (d *Driver) ActCalls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.actCalls
 }
 
 func (r *runtime) Metrics(context.Context) (browser.Metrics, error) {

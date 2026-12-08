@@ -19,6 +19,7 @@ var actSchema = json.RawMessage(`{
     "method":      {"type": "string", "description": "配合 selector 的动作，默认 click。支持 click / double_click / hover / fill / type / select / press / scroll_to / next_chunk / prev_chunk / drag；browser_observe 返回的 method 可原样传入"},
     "arguments":   {"type": "array", "items": {"type": "string"}, "description": "配合 selector 的参数：fill/type 传文本，select 传选项值，press 传键名（例如 Enter），scroll_to 传百分比（例如 50 或 50%），drag 传落点 selector 或两个数字（to_x, to_y）"},
     "variables":   {"type": "object", "additionalProperties": {"type": "string"}, "description": "可选的变量，例如 {\"email\":\"a@b.com\"}；instruction 里用 %name% 引用，敏感值不会进入提示词"},
+    "cache":       {"type": "boolean", "description": "可选：false 跳过本地动作缓存（默认跟随 browser.json 的 actCache）"},
     "within":      {"type": "string", "description": "可选：只在这个容器内找元素（CSS 或 XPath，例如 #main 或 xpath=//table）。页面很大时能显著减少 token 与耗时"},
     "ignore":      {"type": "array", "items": {"type": "string"}, "description": "可选：排除这些子树（CSS 或 XPath，例如导航、cookie 弹窗、广告位）"},
     "timeout_ms":  {"type": "integer", "minimum": 5000, "maximum": 600000, "description": "本次动作的预算，默认 180000"}
@@ -40,6 +41,8 @@ func (*ActTool) Description() string {
 	return "在浏览器里执行一个动作（点击、输入、滚动、拖拽、提交等），直接执行，不需要用户确认。" +
 		"最稳的用法：先用 browser_observe 找到元素，再把返回的 selector 和 method 传给本工具，走确定性执行；" +
 		"不给 selector 时按 instruction 让动作模型自己找元素，适合确实不知道元素在哪的场景。" +
+		"同一 instruction + 页面 + 变量名的调用会走本地动作缓存：第二次起直接回放已学到的 selector，0 token；回放失败会自动重学。" +
+		"含 fill/type 字面量（不是 %变量%）的调用默认不缓存，避免把密码写进缓存；敏感输入请用 variables。" +
 		"页面很大时用 within 把范围收在一个容器里，用 ignore 排除导航/弹窗/广告，token 与耗时都会明显下降。" +
 		"instruction 只描述一件事；多步操作拆成多次调用，便于定位失败。执行前建议先用 browser_extract / browser_screenshot 确认页面状态。"
 }
@@ -62,6 +65,7 @@ func (t *ActTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResu
 		Method      string            `json:"method"`
 		Arguments   []string          `json:"arguments"`
 		Variables   map[string]string `json:"variables"`
+		Cache       *bool             `json:"cache"`
 		Within      string            `json:"within"`
 		Ignore      []string          `json:"ignore"`
 		TimeoutMS   int64             `json:"timeout_ms"`
@@ -117,15 +121,67 @@ func (t *ActTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResu
 				"message":  content,
 				"selector": action.Selector,
 				"method":   method,
+				"cache":    ActCacheInfo{Status: "DISABLED", MissReason: "selector"},
 			}),
 		}, nil
 	}
 
-	outcome, err := h.Page().Act(ctx, ActRequest{
+	page := h.Page()
+	scope := Scope{Within: strings.TrimSpace(in.Within), Ignore: in.Ignore}
+	pageURL, _ := page.URL(ctx)
+
+	useCache := t.mgr.actCache != nil && (in.Cache == nil || *in.Cache)
+	var (
+		cacheKey  string
+		cached    *actCacheEntry
+		cacheMiss string
+	)
+	if useCache && strings.TrimSpace(pageURL) != "" {
+		if key, kerr := buildActCacheKey(instruction, pageURL, in.Variables, scope); kerr == nil {
+			cacheKey = key
+			cached, cacheMiss = t.mgr.actCache.Get(key)
+			if cached != nil && cacheMiss == "" {
+				rendered, rerr := renderActionsVars(cached.Actions, in.Variables)
+				if rerr == nil {
+					if rerr := page.Replay(ctx, rendered); rerr == nil {
+						cached.Hits++
+						t.mgr.actCache.Touch(cacheKey, cached)
+						info := t.cacheInfo("HIT", "", cached)
+						content := fmt.Sprintf("已执行（cache HIT，0 tokens；page_id=%s）", h.ID)
+						return agent.ToolResult{
+							Content: content,
+							Data: mustJSON(map[string]any{
+								"pageId": h.ID, "success": true, "message": content,
+								"actions": cached.Actions, "cache": info,
+							}),
+						}, nil
+					}
+					cacheMiss = "replay_failed"
+					t.mgr.actCache.NoteFailure(cacheKey, cached)
+				} else {
+					cacheMiss = "missing_var"
+				}
+			}
+		}
+	}
+
+	info := ActCacheInfo{Status: "DISABLED", MissReason: "cache_off"}
+	if useCache {
+		info = t.cacheInfo("MISS", cacheMiss, cached)
+		if cacheKey == "" {
+			info = ActCacheInfo{Status: "DISABLED", MissReason: "url_unavailable"}
+		} else if info.MissReason == "" {
+			info.MissReason = "not_found"
+		}
+	} else if in.Cache != nil && !*in.Cache {
+		info.MissReason = "disabled_by_call"
+	}
+
+	outcome, err := page.Act(ctx, ActRequest{
 		Instruction: instruction,
 		Variables:   in.Variables,
 		Timeout:     timeout,
-		Scope:       Scope{Within: strings.TrimSpace(in.Within), Ignore: in.Ignore},
+		Scope:       scope,
 	})
 	if err != nil {
 		return t.withFailureScreenshot(ctx, h, toolErrorResult("browser_act", err)), nil
@@ -141,10 +197,42 @@ func (t *ActTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResu
 			Code:    agent.CodeToolError,
 			Data: mustJSON(map[string]any{
 				"pageId": h.ID, "success": false, "message": content,
-				"actions": outcome.Actions, "usage": outcome.Usage, "cache": outcome.CacheStatus,
+				"actions": outcome.Actions, "usage": outcome.Usage, "cache": info,
 			}),
 		}), nil
 	}
+
+	// 写入缓存：含 fill/type 字面量的动作默认不落盘（可能是密码）。
+	if useCache && cacheKey != "" && len(outcome.Actions) > 0 {
+		if ok, reason := cacheableActions(outcome.Actions, in.Variables); ok {
+			entry := &actCacheEntry{
+				Instruction:  instruction,
+				URL:          pageURL,
+				VariableKeys: sortedKeys(in.Variables),
+				Actions:      outcome.Actions,
+				Tokens:       outcome.Usage.TotalTokens,
+				Learns:       1,
+			}
+			if cached != nil {
+				entry.Hits = cached.Hits
+				entry.Learns = cached.Learns + 1
+			}
+			if err := t.mgr.actCache.Put(cacheKey, entry); err != nil {
+				t.mgr.logger.Warn("写动作缓存失败", "page", h.ID, "err", err)
+				info.MissReason = "write_failed"
+			} else {
+				info = t.cacheInfo("MISS", cacheMiss, entry)
+				if info.MissReason == "" {
+					info.MissReason = "not_found"
+				}
+			}
+		} else {
+			info = ActCacheInfo{Status: "DISABLED", MissReason: reason, Threshold: t.cacheThreshold()}
+		}
+	} else if useCache && cacheKey != "" && len(outcome.Actions) == 0 {
+		info = ActCacheInfo{Status: "DISABLED", MissReason: "no_actions", Threshold: t.cacheThreshold()}
+	}
+
 	return agent.ToolResult{
 		Content: fmt.Sprintf("%s（page_id=%s）", content, h.ID),
 		Data: mustJSON(map[string]any{
@@ -154,9 +242,36 @@ func (t *ActTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResu
 			"description": outcome.Description,
 			"actions":     outcome.Actions,
 			"usage":       outcome.Usage,
-			"cache":       outcome.CacheStatus,
+			"cache":       info,
 		}),
 	}, nil
+}
+
+func (t *ActTool) cacheThreshold() int {
+	if t.mgr.actCache == nil {
+		return 0
+	}
+	return t.mgr.actCache.minHits
+}
+
+func (t *ActTool) cacheInfo(status, reason string, entry *actCacheEntry) ActCacheInfo {
+	info := ActCacheInfo{Status: status, MissReason: reason, Threshold: t.cacheThreshold()}
+	if entry == nil {
+		return info
+	}
+	info.HitCount = entry.Hits
+	if reason == "threshold" {
+		info.HitCount = entry.Hits + entry.Learns
+	}
+	if status == "HIT" {
+		info.TokensSaved = entry.Tokens
+	}
+	if at := entry.verifiedAt(); !at.IsZero() {
+		if age := time.Since(at); age > 0 {
+			info.AgeMS = age.Milliseconds()
+		}
+	}
+	return info
 }
 
 // canonicalActMethod 把模型和 observe 传来的 method 归一成内部写法。

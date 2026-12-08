@@ -46,6 +46,20 @@ type Config struct {
 	// 否则同一份 flow 第二次跑会直接返回上一次的数据。
 	FlowExtractCacheTTL Duration `json:"flowExtractCacheTTL"`
 
+	// ActCache 控制 browser_act 自然语言动作的本地缓存；nil 默认开启。
+	// 键 = instruction + 规范化 URL（含 hash 路由）+ 变量名 + 作用域；
+	// 第二次相同调用直接回放已学到的 selector，0 推理。
+	ActCache *bool `json:"actCache"`
+	// ActCacheDir 是动作缓存目录；空 = <FlowsDir>/.cache/act。
+	ActCacheDir string `json:"actCacheDir"`
+	// ActCacheTTL 是动作缓存的时效；<=0 使用默认 7 天。
+	ActCacheTTL Duration `json:"actCacheTTL"`
+	// ActCacheMaxEntries 限制缓存文件数量；<=0 使用默认 500。
+	ActCacheMaxEntries int `json:"actCacheMaxEntries"`
+	// ActCacheMinHits 是开始 serve 前需要看到的相同结果次数；<=0 使用默认 1。
+	// 2 = 第一次学会后先不 serve，第二次仍走模型，第三次才命中。
+	ActCacheMinHits int `json:"actCacheMinHits"`
+
 	// IdleTimeout 是整浏览器空闲回收时间；<=0 使用默认 15m。
 	IdleTimeout Duration `json:"idleTimeout"`
 	// MaxPages 限制单个浏览器最多同时打开的标签数；<=0 使用默认 8。
@@ -154,6 +168,14 @@ func (c Config) SelfHealEnabled() bool {
 	return *c.SelfHeal
 }
 
+// ActCacheEnabled 返回 browser_act 的本地动作缓存是否开启，默认 true。
+func (c Config) ActCacheEnabled() bool {
+	if c.ActCache == nil {
+		return true
+	}
+	return *c.ActCache
+}
+
 // ExtractIframesEnabled 返回抽取快照是否遍历 iframe，默认 false。
 func (c Config) ExtractIframesEnabled() bool {
 	if c.ExtractIframes == nil {
@@ -190,6 +212,15 @@ func (c Config) withDefaults() Config {
 	}
 	if c.FlowExtractCacheTTL <= 0 {
 		c.FlowExtractCacheTTL = Duration(24 * time.Hour)
+	}
+	if c.ActCacheTTL <= 0 {
+		c.ActCacheTTL = Duration(7 * 24 * time.Hour)
+	}
+	if c.ActCacheMaxEntries <= 0 {
+		c.ActCacheMaxEntries = 500
+	}
+	if c.ActCacheMinHits <= 0 {
+		c.ActCacheMinHits = 1
 	}
 	if c.IdleTimeout <= 0 {
 		c.IdleTimeout = Duration(15 * time.Minute)

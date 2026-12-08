@@ -24,13 +24,17 @@ type flowLock struct {
 }
 
 type flowLockEntry struct {
-	IntentHash  string          `json:"intentHash"`
-	Actions     []ObserveAction `json:"actions"`
-	Fingerprint flowFingerprint `json:"fingerprint"`
-	VerifiedAt  string          `json:"verifiedAt,omitempty"`
-	Runs        int             `json:"runs,omitempty"`
-	Fails       int             `json:"fails,omitempty"`
-	Source      string          `json:"source,omitempty"`
+	IntentHash string          `json:"intentHash"`
+	Actions    []ObserveAction `json:"actions"`
+	// TemplateArgs 表示 actions[].arguments 里存的是 %var% 模板而不是渲染后的值。
+	// 老版本存的是 "China" 这类实参；没有这个标记的条目带参数时不能直接回放，
+	// 否则换 --var 仍会输入旧值，密码也会落在 lock 文件里。
+	TemplateArgs bool            `json:"templateArgs,omitempty"`
+	Fingerprint  flowFingerprint `json:"fingerprint"`
+	VerifiedAt   string          `json:"verifiedAt,omitempty"`
+	Runs         int             `json:"runs,omitempty"`
+	Fails        int             `json:"fails,omitempty"`
+	Source       string          `json:"source,omitempty"`
 }
 
 var flowLockMu sync.Mutex
@@ -58,6 +62,13 @@ func LoadLock(path string) (*flowLock, error) {
 	}
 	if l.Entries == nil {
 		l.Entries = map[string]flowLockEntry{}
+	}
+	// 升级清理：老版本把渲染后的实参（可能含密码）写进了 lock。
+	// 这些条目无法安全回放，直接丢掉，下一次运行按模板重学。
+	for id, e := range l.Entries {
+		if !e.TemplateArgs && actionsHaveArguments(e.Actions) {
+			delete(l.Entries, id)
+		}
 	}
 	l.Version = 1
 	return &l, nil
@@ -117,11 +128,30 @@ func (l *flowLock) Apply(st FlowStep, fp flowFingerprint) ([]ObserveAction, bool
 	if e.Fingerprint.Host != fp.Host || e.Fingerprint.Path != fp.Path {
 		return nil, false
 	}
+	// SPA 视图不同（#/content/page vs #/other）不能复用；老条目没有 route，
+	// 当前页有 route 时视为未命中，强制重学一次。
+	if e.Fingerprint.Route != fp.Route {
+		return nil, false
+	}
+	// 老版本把渲染后的实参写进了 lock（如 "China"）。带参数又没有模板标记的
+	// 条目直接跳过，让 direct / fallback 重新学一条模板动作。
+	if !e.TemplateArgs && actionsHaveArguments(e.Actions) {
+		return nil, false
+	}
 	// 老条目没有 queryKeys：视为未记录，跳过比较（避免升级后 lock 全部失效）。
 	if e.Fingerprint.QueryKeys != "" && e.Fingerprint.QueryKeys != fp.QueryKeys {
 		return nil, false
 	}
 	return e.Actions, true
+}
+
+func actionsHaveArguments(actions []ObserveAction) bool {
+	for _, a := range actions {
+		if len(a.Arguments) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Learn 记录一次成功执行：authored = 按 flow 里的 selector 直接跑通；
@@ -136,6 +166,7 @@ func (l *flowLock) Learn(st FlowStep, fp flowFingerprint, actions []ObserveActio
 	e := l.Entries[st.ID]
 	e.IntentHash = intentHash(st)
 	e.Actions = actions
+	e.TemplateArgs = true
 	e.Fingerprint = fp
 	e.VerifiedAt = time.Now().Format(time.RFC3339)
 	e.Runs++

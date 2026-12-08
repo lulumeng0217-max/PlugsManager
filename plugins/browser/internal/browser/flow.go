@@ -339,8 +339,11 @@ func RenderVars(s string, vars map[string]string) (string, error) {
 // 值不参与比较：分页列表 ?page=1 / ?page=2 是同一套模板，选择器可以复用；
 // 参数名不同则说明是另一个视图（?tab=orders），复用记录会点错东西。
 type flowFingerprint struct {
-	Host      string `json:"host"`
-	Path      string `json:"path"`
+	Host string `json:"host"`
+	Path string `json:"path"`
+	// Route 是 SPA 的 hash 路由（#/content/page）。CMS 这类应用 host/path 都是 /，
+	// 不比较 route 会把「内容页」学到的动作回放到别的视图上。
+	Route     string `json:"route,omitempty"`
 	QueryKeys string `json:"queryKeys,omitempty"`
 	Title     string `json:"title,omitempty"`
 }
@@ -350,6 +353,7 @@ func fingerprintFrom(rawURL, title string) flowFingerprint {
 	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
 		fp.Host = u.Host
 		fp.Path = u.Path
+		fp.Route = routeFromFragment(u.Fragment)
 		if q := u.Query(); len(q) > 0 {
 			keys := make([]string, 0, len(q))
 			for k := range q {
@@ -360,6 +364,29 @@ func fingerprintFrom(rawURL, title string) flowFingerprint {
 		}
 	}
 	return fp
+}
+
+// routeFromFragment 把 hash 路由归一成 /content/page：
+//   - "#/content/page" / "#!/content/page" -> "/content/page"
+//   - 纯锚点 "#section" -> ""（不算视图）
+//   - 路由里的查询串丢掉，只保留视图路径
+func routeFromFragment(frag string) string {
+	frag = strings.TrimSpace(frag)
+	if frag == "" {
+		return ""
+	}
+	frag = strings.TrimPrefix(frag, "!")
+	if !strings.HasPrefix(frag, "/") {
+		return ""
+	}
+	if i := strings.IndexByte(frag, '?'); i >= 0 {
+		frag = frag[:i]
+	}
+	frag = strings.TrimRight(frag, "/")
+	if frag == "" {
+		return "/"
+	}
+	return frag
 }
 
 // intentHash 只覆盖「这一步要做什么」，不覆盖运行时变量值；

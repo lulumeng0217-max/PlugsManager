@@ -78,6 +78,88 @@ func TestFingerprintLegacyEntryStillApplies(t *testing.T) {
 	}
 }
 
+// SPA 的 hash 路由是视图身份的一部分：同 host/path 的不同 #/route 不能复用。
+func TestFingerprintIncludesSPARoute(t *testing.T) {
+	page := fingerprintFrom("https://cms.example/#/content/page", "Content")
+	tour := fingerprintFrom("https://cms.example/#/content/tour", "Tour")
+	paged := fingerprintFrom("https://cms.example/#/content/page?id=2", "Content")
+
+	if page.Route != "/content/page" || tour.Route != "/content/tour" || paged.Route != "/content/page" {
+		t.Fatalf("route 解析错误: page=%q tour=%q paged=%q", page.Route, tour.Route, paged.Route)
+	}
+
+	st := FlowStep{ID: "s1", Do: "click", Selector: "#save"}
+	lock := &flowLock{Version: 1, Entries: map[string]flowLockEntry{}}
+	lock.Learn(st, page, []ObserveAction{{Selector: "#save", Method: "click"}}, "authored")
+	if _, ok := lock.Apply(st, tour); ok {
+		t.Fatal("不同 hash 路由不应复用 lock")
+	}
+	if _, ok := lock.Apply(st, paged); !ok {
+		t.Fatal("同一路由、不同 query 值应复用（分页/详情靠它）")
+	}
+	// 纯锚点不算视图：route 为空，老的非 SPA 页面继续命中。
+	anchor := fingerprintFrom("https://cms.example/staff#section", "Staff")
+	if anchor.Route != "" {
+		t.Fatalf("锚点不应被当成 hash 路由: %q", anchor.Route)
+	}
+}
+
+// 老版本把渲染后的实参写进了 lock（"China"），升级后不能直接回放：
+// 否则换 --var 仍输入旧值，密码也会被复用。
+func TestLockRejectsRenderedArgs(t *testing.T) {
+	st := FlowStep{ID: "fill", Do: "fill", Selector: "#q", Value: "%keyword%"}
+	fp := flowFingerprint{Host: "cms.example", Path: "/"}
+	lock := &flowLock{Version: 1, Entries: map[string]flowLockEntry{
+		"fill": {
+			IntentHash:  intentHash(st),
+			Actions:     []ObserveAction{{Selector: "#q", Method: "fill", Arguments: []string{"China"}}},
+			Fingerprint: fp,
+		},
+	}}
+	if _, ok := lock.Apply(st, fp); ok {
+		t.Fatal("没有 templateArgs 标记的带参条目不应命中")
+	}
+
+	lock.Learn(st, fp, []ObserveAction{{Selector: "#q", Method: "fill", Arguments: []string{"%keyword%"}}}, "authored")
+	got, ok := lock.Apply(st, fp)
+	if !ok || len(got) != 1 || got[0].Arguments[0] != "%keyword%" {
+		t.Fatalf("模板条目应命中: %+v, %v", got, ok)
+	}
+}
+
+// LoadLock 时直接清掉老版本的带参条目：它们可能含密码，且回放会输错值。
+func TestLoadLockDropsRenderedArgs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "demo.lock.json")
+	raw := `{
+  "version": 1,
+  "entries": {
+    "fill": {
+      "intentHash": "x",
+      "actions": [{"selector": "#q", "method": "fill", "arguments": ["secret"]}],
+      "fingerprint": {"host": "cms.example", "path": "/"}
+    },
+    "click": {
+      "intentHash": "y",
+      "actions": [{"selector": "#save", "method": "click"}],
+      "fingerprint": {"host": "cms.example", "path": "/"}
+    }
+  }
+}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := LoadLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := lock.Entries["fill"]; ok {
+		t.Fatal("带参且没有 templateArgs 的老条目应被清掉")
+	}
+	if _, ok := lock.Entries["click"]; !ok {
+		t.Fatal("无参老条目应保留")
+	}
+}
+
 // runs/ 只保留最近 N 天的记录文件，别的文件不碰。
 func TestPruneFlowRuns(t *testing.T) {
 	dir := t.TempDir()

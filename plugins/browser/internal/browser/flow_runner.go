@@ -333,10 +333,12 @@ func (r *flowRun) execAction(ctx context.Context, st FlowStep, do string, vars m
 	if err != nil {
 		return err
 	}
+	// lock 存模板（%var%），direct 用渲染后的值；两者不能混。
+	tplArgs := templateActionArgs(st)
 
 	// 1) lock 命中：确定性回放，0 推理。
 	if actions, ok := r.lock.Apply(st, fp); ok {
-		if err := r.page.Replay(ctx, actions); err == nil {
+		if err := r.replayWithVars(ctx, actions, vars); err == nil {
 			r.via[st.ID] = "selector"
 			return r.checkExpect(ctx, st, vars)
 		}
@@ -351,7 +353,7 @@ func (r *flowRun) execAction(ctx context.Context, st FlowStep, do string, vars m
 			r.lock.Learn(st, fp, []ObserveAction{{
 				Selector:    NormalizeSelector(sel),
 				Method:      flowActionMethod(do),
-				Arguments:   args,
+				Arguments:   tplArgs,
 				Description: st.ID,
 			}}, "authored")
 			return r.checkExpect(ctx, st, vars)
@@ -363,12 +365,14 @@ func (r *flowRun) execAction(ctx context.Context, st FlowStep, do string, vars m
 	}
 
 	// 3) 兜底：让动作模型找一次元素，成功后把新动作写进 lock。
-	instruction, err := RenderVars(st.Fallback.Act, vars)
-	if err != nil {
-		return err
+	// 传模板 + Variables，模型看到的仍是 %name%，学到的动作也保留占位符。
+	instruction := strings.TrimSpace(st.Fallback.Act)
+	if instruction == "" {
+		return fmt.Errorf("flow: step %q 的 fallback.act 为空", st.ID)
 	}
 	out, actErr := r.page.Act(ctx, ActRequest{
 		Instruction: instruction,
+		Variables:   vars,
 		Timeout:     timeout,
 		Scope:       st.Scope(),
 	})
@@ -381,9 +385,81 @@ func (r *flowRun) execAction(ctx context.Context, st FlowStep, do string, vars m
 	r.via[st.ID] = "act"
 	r.tokens[st.ID] = out.Usage.TotalTokens
 	if len(out.Actions) > 0 {
-		r.lock.Learn(st, fp, out.Actions, "fallback-act")
+		r.lock.Learn(st, fp, lockActionsForStep(st, out.Actions), "fallback-act")
 	}
 	return r.checkExpect(ctx, st, vars)
+}
+
+// replayWithVars 把 lock 里的 %var% 模板渲染成这次运行的实参再回放。
+// 这样同一条 lock 能服务不同的 --var，也不会把密码写进 lock 文件。
+func (r *flowRun) replayWithVars(ctx context.Context, actions []ObserveAction, vars map[string]string) error {
+	rendered, err := renderActionsVars(actions, vars)
+	if err != nil {
+		return err
+	}
+	return r.page.Replay(ctx, rendered)
+}
+
+// renderActionsVars 渲染动作参数里的 %name%，返回新切片，不修改原动作。
+func renderActionsVars(actions []ObserveAction, vars map[string]string) ([]ObserveAction, error) {
+	rendered := make([]ObserveAction, len(actions))
+	copy(rendered, actions)
+	for i := range rendered {
+		if len(rendered[i].Arguments) == 0 {
+			continue
+		}
+		args := make([]string, len(rendered[i].Arguments))
+		for j, arg := range rendered[i].Arguments {
+			v, err := RenderVars(arg, vars)
+			if err != nil {
+				return nil, err
+			}
+			args[j] = v
+		}
+		rendered[i].Arguments = args
+	}
+	return rendered, nil
+}
+
+// templateActionArgs 返回这一步在 lock 里应该保存的模板参数。
+// fill/type 用 value（%var% 原样），select 用 values/value；其余动作没有参数。
+func templateActionArgs(st FlowStep) []string {
+	switch strings.ToLower(strings.TrimSpace(st.Do)) {
+	case "fill", "type":
+		return []string{st.Value}
+	case "select":
+		if len(st.Values) > 0 {
+			return append([]string(nil), st.Values...)
+		}
+		return []string{st.Value}
+	default:
+		return nil
+	}
+}
+
+// lockActionsForStep 用 flow 里的模板覆盖模型学到的输入参数。
+// 模型有时会把 %keyword% 直接解析成 "Japan" 再返回；不覆盖就会把实参写进 lock。
+func lockActionsForStep(st FlowStep, actions []ObserveAction) []ObserveAction {
+	tpl := templateActionArgs(st)
+	if tpl == nil {
+		return actions
+	}
+	do := strings.ToLower(strings.TrimSpace(st.Do))
+	out := make([]ObserveAction, len(actions))
+	copy(out, actions)
+	for i := range out {
+		method, ok := canonicalActMethod(out[i].Method)
+		if !ok {
+			continue
+		}
+		match := (do == "fill" && method == "fill") ||
+			(do == "type" && (method == "type" || method == "fill")) ||
+			(do == "select" && method == "select")
+		if match {
+			out[i].Arguments = append([]string(nil), tpl...)
+		}
+	}
+	return out
 }
 
 func (r *flowRun) actionArgs(st FlowStep, vars map[string]string) ([]string, error) {

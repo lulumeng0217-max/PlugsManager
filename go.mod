@@ -32,4 +32,4 @@ require (
 
 // 本地开发:宿主还没打 tag / 公开时,指向并排检出的宿主仓库。
 // 发布前删掉这一行并 require 真实版本(见 README「开发」)。
-replace gitee.com/meng-cl/goagent => ../../goagent
+replace gitee.com/meng-cl/goagent => ../goagent

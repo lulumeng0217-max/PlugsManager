@@ -49,6 +49,9 @@ type Manager struct {
 	logger *slog.Logger
 	policy *Policy
 	now    func() time.Time
+	// actCache 是 browser_act 自然语言动作的本地缓存；nil 表示关闭。
+	// 和 flow lock 分开：flow 按 step id，act 按 instruction + 页面。
+	actCache *actCache
 
 	launchMu sync.Mutex
 	mu       sync.Mutex
@@ -167,6 +170,16 @@ func New(cfg Config, deps Deps) (*Manager, error) {
 	}
 	if deps.Clock != nil {
 		m.now = deps.Clock
+	}
+	if cfg.ActCacheEnabled() {
+		dir := strings.TrimSpace(cfg.ActCacheDir)
+		if dir == "" {
+			dir = filepath.Join(cfg.FlowsDir, ".cache", "act")
+		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+		m.actCache = newActCache(dir, cfg.ActCacheTTL.D(), cfg.ActCacheMaxEntries, cfg.ActCacheMinHits, logger)
 	}
 	if cfg.IdleTimeout > 0 {
 		go m.reapIdle()

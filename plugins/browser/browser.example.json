@@ -16,6 +16,18 @@
   // 缓存键是 URL + 标题 + instruction + schema，不含时间；没有时效的话，
   // 同一份 flow 第二次跑会直接返回上一次的数据（browser_flow(refresh=true) 可强制重抽）。
   "flowExtractCacheTTL": "24h",
+  // actCache: browser_act 自然语言动作的本地缓存，默认开启。
+  // 键 = instruction + 规范化 URL（含 hash 路由）+ 变量名 + 作用域；第二次相同调用直接回放，0 推理。
+  // 含 fill/type 字面量（不是 %变量%）的调用默认不缓存，避免密码落盘；敏感输入请用 variables。
+  "actCache": true,
+  // actCacheDir: 空 = <flowsDir>/.cache/act；也可以指到固定目录。
+  "actCacheDir": "",
+  // actCacheTTL: 动作缓存时效，默认 7 天；页面改版后过期不命中。
+  "actCacheTTL": "168h",
+  // actCacheMaxEntries: 最多保留多少个动作缓存文件（按最近使用淘汰），默认 500。
+  "actCacheMaxEntries": 500,
+  // actCacheMinHits: 相同结果看到几次才开始 serve；1 = 学会后下次就命中，2 = 再确认一次。
+  "actCacheMinHits": 1,
   "allowedDomains": [],
   // blockedDomains: 一律拒绝的域：导航层直接报错，浏览器层还会拦掉这些主机的请求（含子资源）。
   // 用来挡统计 / 广告 / 客服浮窗，networkidle 更早到、快照也更干净。例如：
