@@ -8,7 +8,7 @@
 - `selector` 路径支持 click / double_click / hover / fill / type / select / press / scroll_to / next_chunk / prev_chunk / drag；`browser_observe` 返回的 method 可原样传入。drag（排序列表、拖拽上传区）：`selector` 是起点，`arguments` 写落点 selector，画布类写两个数字坐标；两端必须同时在视口内，否则报错，先滚动。
 - If a click targets a tiny icon, prefer the selector `browser_observe` returns for the row/wrapper over one ending in `/svg[...]`; SVG steps cannot be matched by XPath without a namespace, and the browser tooling falls back to the HTML wrapper when it can.
 - 页面很大时给 `browser_observe` / `browser_act` / `browser_extract` 传 `within`（容器选择器）和 `ignore`（导航、cookie 弹窗、广告位）。只快照用得到的区域，token 与耗时都会按被排除的比例下降；`within` 匹配不到时会直接报错，不要忽略它去撞整页。
-- `browser_wait` 是唯一的等待原语，不花 token：`mode=selector` 等元素出现/消失，`mode=load` 等 `networkidle` / `domcontentloaded` / `load`，`mode=function` 轮询一段 JS。点击提交、翻页、切换筛选之后先 wait，再 `browser_extract` / `browser_screenshot`，不要靠反复截图去撞状态。
+- `browser_wait` 是唯一的等待原语，不花 token：`mode=selector` 等元素出现/消失，`mode=load` 等加载状态（默认 `domcontentloaded`；后台 SPA 的 `networkidle` 常到不了，超时返回可继续读取），`mode=function` 轮询 JS。点击提交、翻页、切换筛选之后先 wait 再读，不要靠反复截图撞状态。
 - `browser_upload` 给 `<input type=file>` 挂本地文件（`selector` + `paths`，路径必须在当前工作区内）；挂完通常还要一次 `browser_act` 点保存/提交。
 - `browser_viewport` 设当前标签的视口（CSS 像素：桌面 1440×900、手机 390×844）。它是页级设置、一直生效，用来让响应式站点按预期排版，或让截图尺寸固定；改完先 `browser_wait` 等重排，桌面任务做完记得设回来。
 - `browser_extract` returns JSON; give it a clear instruction and, when useful, a `fields` hint. `browser_screenshot` attaches an image to the conversation, and when the current model supports vision the screenshot is also shown to you on the next turn (downscaled, one image per tool result). A failed `browser_act` automatically attaches a screenshot of the page state, so read it before retrying blindly.

@@ -258,7 +258,7 @@ func buildActCacheKey(instruction, rawURL string, vars map[string]string, scope 
 		Ignore       []string `json:"ignore,omitempty"`
 	}{
 		Version:      actCacheVersion,
-		Instruction:  strings.TrimSpace(instruction),
+		Instruction:  normalizeActInstruction(instruction),
 		URL:          normalizeActCacheURL(rawURL),
 		VariableKeys: sortedKeys(vars),
 		Within:       strings.TrimSpace(scope.Within),
@@ -270,6 +270,17 @@ func buildActCacheKey(instruction, rawURL string, vars map[string]string, scope 
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// normalizeActInstruction 收敛同一意图的不同写法：大小写、连续空白、句尾标点。
+//
+// 动作缓存原来按整句精确匹配，模型跨会话换个说法（「点击 Edit 按钮」/
+// 「点击 Tours-Description 的 Edit 按钮」/ 英文）就永远 miss，等于没缓存。
+// 不做同义词级归一（那需要模型），但至少把纯格式差异吃掉。
+func normalizeActInstruction(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.TrimRight(s, "。.!！?？,，;；:：、")
 }
 
 func sortedKeys(vars map[string]string) []string {

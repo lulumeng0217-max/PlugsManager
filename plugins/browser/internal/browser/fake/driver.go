@@ -25,6 +25,8 @@ type Options struct {
 	// StrictSelectors 为 true 时，动作命中不存在的 selector 会返回错误，
 	// 用来测试 flow 的 fallback 与 lock 学习。
 	StrictSelectors bool
+	// WaitLoadErr 非空时 WaitForLoad 返回它，用来模拟 SPA 的 networkidle 超时。
+	WaitLoadErr error
 }
 
 // SelectorState 描述一个假元素。
@@ -427,7 +429,7 @@ func (p *page) GoForward(context.Context) error { p.driver.recordNav("forward");
 
 func (p *page) WaitForLoad(_ context.Context, state string, _ time.Duration) error {
 	p.driver.recordWait("load:" + state)
-	return nil
+	return p.driver.opt.WaitLoadErr
 }
 
 func (p *page) WaitForFunction(_ context.Context, expression string, _ time.Duration) error {

@@ -20,6 +20,11 @@ var browserAgentPrompt string
 // browserAgentTools 是子 Agent 的白名单,与 Manager.Register 登记的 browser_* 工具一致。
 // 白名单在登记时只校验「已存在的工具」;browser 被 browser.json 关掉时工具不存在,
 // 但那时 setup 也不会提供这个 Agent(见 plugin.setup)。
+//
+// 这里故意不写 recall_history:读被压缩/外置历史的取回入口由宿主统一注入
+// (goagent 的 agent/subagent.go childTools),它不属于插件的业务能力。
+// 写进白名单虽然不会报错(缺失的工具名在 Subset 时被忽略),但会让「browser_* =
+// 本插件登记的工具」这条约定失真,也会让没实现该工具的宿主看起来像配置错误。
 var browserAgentTools = []string{
 	"browser_open",
 	"browser_tabs",

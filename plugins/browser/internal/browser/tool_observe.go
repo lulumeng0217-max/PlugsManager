@@ -32,9 +32,10 @@ func NewObserveTool(mgr *Manager) *ObserveTool { return &ObserveTool{mgr: mgr} }
 func (*ObserveTool) Name() string { return "browser_observe" }
 
 func (*ObserveTool) Description() string {
-	return "观察页面，返回与 instruction 匹配的可执行动作（选择器、描述、方法、参数）。" +
+	return "观察页面，返回与 instruction 匹配的可执行动作（选择器、描述、可访问名、方法、参数）。" +
 		"这是只读操作，不会点击或提交。适合在执行 browser_act 前确认页面上到底有什么：" +
-		"把结果里的 selector 和 method 原样传给 browser_act（selector=...），就能确定性执行，不用再让模型找一遍元素。"
+		"把结果里的 selector 和 method 原样传给 browser_act（selector=...），就能确定性执行，不用再让模型找一遍元素。" +
+		"图标按钮也会带 name（aria-label / title / placeholder / 可见文本）与 disabled，不用再逐个 hover 猜 tooltip。"
 }
 
 func (*ObserveTool) Schema() json.RawMessage { return observeSchema }

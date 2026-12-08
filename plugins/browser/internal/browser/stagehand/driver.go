@@ -796,7 +796,65 @@ func (p *page) Observe(ctx context.Context, req browser.ObserveRequest) ([]brows
 	if err != nil {
 		return nil, wrapErr(err)
 	}
-	return fromActions(res.Data), nil
+	actions := fromActions(res.Data)
+	p.enrichActions(ctx, actions)
+	return actions, nil
+}
+
+// enrichActions 给 observe 结果补可访问名和 disabled，帮助模型认图标按钮。
+//
+// 为什么值得多做一次 DOM 查询：
+//   - Stagehand 的 observe 是模型调用，对无文字按钮只能写「Unlabeled … likely …」；
+//   - 模型为了确认，只能 hover → extract tooltip，一个按钮两轮、十几到二十几秒；
+//   - 这里每条 action 只跑一次几毫秒的 page.evaluate，零模型 token。
+//
+// 查询失败（iframe 内元素、页面已跳走）就跳过，不影响 observe 本身。
+func (p *page) enrichActions(ctx context.Context, actions []browser.ObserveAction) {
+	const maxEnrich = 60
+	for i := range actions {
+		if i >= maxEnrich {
+			return
+		}
+		selector := strings.TrimSpace(actions[i].Selector)
+		if selector == "" {
+			continue
+		}
+		selJSON, err := json.Marshal(selector)
+		if err != nil {
+			continue
+		}
+		expr := fmt.Sprintf(`(() => {
+  const el = %s;
+  if (!el) return null;
+  const text = (v) => (v == null ? '' : String(v)).replace(/\s+/g, ' ').trim();
+  const name = text(el.getAttribute('aria-label')) ||
+    text(el.getAttribute('title')) ||
+    text(el.getAttribute('placeholder')) ||
+    text(el.getAttribute('name')) ||
+    text(el.innerText) ||
+    text(el.textContent) ||
+    text(el.value);
+  const disabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true');
+  return { name: name.slice(0, 160), disabled };
+})()`, selectorExpr(selJSON))
+		evalCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		raw, evalErr := p.p.Evaluate(evalCtx, expr)
+		cancel()
+		if evalErr != nil || len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var info struct {
+			Name     string `json:"name"`
+			Disabled bool   `json:"disabled"`
+		}
+		if err := json.Unmarshal(raw, &info); err != nil {
+			continue
+		}
+		if info.Name != "" {
+			actions[i].Name = info.Name
+		}
+		actions[i].Disabled = info.Disabled
+	}
 }
 
 func (p *page) Extract(ctx context.Context, req browser.ExtractRequest) (json.RawMessage, error) {

@@ -113,6 +113,35 @@ func (t *ActTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResu
 			return t.withFailureScreenshot(ctx, h, toolErrorResult("browser_act", err)), nil
 		}
 		content := fmt.Sprintf("已执行 %s（selector=%s，page_id=%s）", method, action.Selector, h.ID)
+		// 确定性路径不再绕 Stagehand，但把它顺手记成「这句话 → 这个动作」。
+		// 之前这里直接返回 DISABLED，等于推荐的 selector 路径永远教不会缓存；
+		// 模型下次同一句话不传 selector 时仍要重新 observe / 让动作模型找元素。
+		info := ActCacheInfo{Status: "DISABLED", MissReason: "selector"}
+		if method != "drag" && t.mgr.actCache != nil && (in.Cache == nil || *in.Cache) {
+			if pageURL, err := h.Page().URL(ctx); err == nil && strings.TrimSpace(pageURL) != "" {
+				scope := Scope{Within: strings.TrimSpace(in.Within), Ignore: in.Ignore}
+				if key, kerr := buildActCacheKey(instruction, pageURL, in.Variables, scope); kerr == nil {
+					if ok, reason := cacheableActions([]ObserveAction{action}, in.Variables); ok {
+						entry := &actCacheEntry{
+							Instruction:  instruction,
+							URL:          pageURL,
+							VariableKeys: sortedKeys(in.Variables),
+							Actions:      []ObserveAction{action},
+							Learns:       1,
+						}
+						if prev, _ := t.mgr.actCache.Get(key); prev != nil {
+							entry.Hits = prev.Hits
+							entry.Learns = prev.Learns + 1
+						}
+						if err := t.mgr.actCache.Put(key, entry); err == nil {
+							info = ActCacheInfo{Status: "MISS", MissReason: "selector_learned", Threshold: t.cacheThreshold()}
+						}
+					} else {
+						info = ActCacheInfo{Status: "DISABLED", MissReason: reason, Threshold: t.cacheThreshold()}
+					}
+				}
+			}
+		}
 		return agent.ToolResult{
 			Content: content,
 			Data: mustJSON(map[string]any{
@@ -121,7 +150,7 @@ func (t *ActTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResu
 				"message":  content,
 				"selector": action.Selector,
 				"method":   method,
-				"cache":    ActCacheInfo{Status: "DISABLED", MissReason: "selector"},
+				"cache":    info,
 			}),
 		}, nil
 	}

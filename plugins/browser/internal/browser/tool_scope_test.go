@@ -14,7 +14,7 @@ import (
 
 func newTestRegistry(t *testing.T, driver browser.Driver) (*agent.Registry, context.Context) {
 	t.Helper()
-	mgr, err := browser.New(browser.Config{Enabled: true}, browser.Deps{Driver: driver})
+	mgr, err := browser.New(browser.Config{Enabled: true, FlowsDir: t.TempDir()}, browser.Deps{Driver: driver})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestUploadRestrictsToWorkspace(t *testing.T) {
 	}
 
 	driver := fake.New()
-	mgr, err := browser.New(browser.Config{Enabled: true}, browser.Deps{Driver: driver})
+	mgr, err := browser.New(browser.Config{Enabled: true, FlowsDir: t.TempDir()}, browser.Deps{Driver: driver})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

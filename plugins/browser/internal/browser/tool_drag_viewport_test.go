@@ -13,6 +13,9 @@ import (
 func newRegistryWithConfig(t *testing.T, cfg browser.Config, driver browser.Driver) (*agent.Registry, context.Context) {
 	t.Helper()
 	cfg.Enabled = true
+	if cfg.FlowsDir == "" {
+		cfg.FlowsDir = t.TempDir()
+	}
 	mgr, err := browser.New(cfg, browser.Deps{Driver: driver})
 	if err != nil {
 		t.Fatalf("New: %v", err)

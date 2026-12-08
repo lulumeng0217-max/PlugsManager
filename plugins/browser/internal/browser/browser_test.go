@@ -24,6 +24,11 @@ func testScope() agent.RequestScope {
 func newManager(t *testing.T, cfg browser.Config) *browser.Manager {
 	t.Helper()
 	cfg.Enabled = true
+	// 空的 flowsDir 会被 manager 解析成当前目录（CLI 的默认行为）。
+	// 测试里必须落到临时目录，否则 selector 学到的动作缓存会写进仓库。
+	if cfg.FlowsDir == "" {
+		cfg.FlowsDir = t.TempDir()
+	}
 	mgr, err := browser.New(cfg, browser.Deps{Driver: fake.New()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -155,7 +160,7 @@ func TestActWithSelectorSkipsModel(t *testing.T) {
 		// 如果工具仍走自然语言 Act，会拿到失败结果；用它来证明 selector 路径没有调用模型。
 		Act: &browser.ActOutcome{Success: false, Message: "should not be called"},
 	})
-	mgr, err := browser.New(browser.Config{Enabled: true}, browser.Deps{Driver: driver})
+	mgr, err := browser.New(browser.Config{Enabled: true, FlowsDir: t.TempDir()}, browser.Deps{Driver: driver})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -258,7 +263,7 @@ func TestActFailureAttachesScreenshot(t *testing.T) {
 	driver := fake.New(fake.Options{
 		Act: &browser.ActOutcome{Success: false, Message: "no action found"},
 	})
-	mgr, err := browser.New(browser.Config{Enabled: true}, browser.Deps{Driver: driver})
+	mgr, err := browser.New(browser.Config{Enabled: true, FlowsDir: t.TempDir()}, browser.Deps{Driver: driver})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -291,7 +296,7 @@ func TestActFailureAttachesScreenshot(t *testing.T) {
 func TestSlotsAreIsolated(t *testing.T) {
 	driver := fake.New()
 	ws := t.TempDir()
-	mgr, err := browser.New(browser.Config{Enabled: true}, browser.Deps{Driver: driver})
+	mgr, err := browser.New(browser.Config{Enabled: true, FlowsDir: t.TempDir()}, browser.Deps{Driver: driver})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -409,7 +414,7 @@ func TestCloseAll(t *testing.T) {
 // 既不复用不了也不重启。现在应当丢弃死运行时、重新拉起浏览器，并让这次调用成功。
 func TestRelaunchAfterBrowserWindowClosed(t *testing.T) {
 	driver := fake.New()
-	mgr, err := browser.New(browser.Config{Enabled: true}, browser.Deps{Driver: driver})
+	mgr, err := browser.New(browser.Config{Enabled: true, FlowsDir: t.TempDir()}, browser.Deps{Driver: driver})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

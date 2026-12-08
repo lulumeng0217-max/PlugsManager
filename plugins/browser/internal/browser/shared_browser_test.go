@@ -16,7 +16,7 @@ import (
 func TestSessionsInSameWorkspaceShareBrowser(t *testing.T) {
 	driver := fake.New()
 	ws := t.TempDir()
-	mgr, err := browser.New(browser.Config{Enabled: true}, browser.Deps{Driver: driver})
+	mgr, err := browser.New(browser.Config{Enabled: true, FlowsDir: t.TempDir()}, browser.Deps{Driver: driver})
 	if err != nil {
 		t.Fatal(err)
 	}

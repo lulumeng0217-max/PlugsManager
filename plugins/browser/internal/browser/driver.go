@@ -199,8 +199,14 @@ type ActOutcome struct {
 type ObserveAction struct {
 	Selector    string   `json:"selector,omitempty"`
 	Description string   `json:"description,omitempty"`
-	Method      string   `json:"method,omitempty"`
-	Arguments   []string `json:"arguments,omitempty"`
+	// Name 是可访问名：aria-label / title / placeholder / name / 可见文本。
+	// Stagehand 对没有文字的图标按钮只能给出「Unlabeled button, likely …」，
+	// 模型只能 hover + extract 逐个猜 tooltip；这里在 observe 后补一次零 token 的 DOM 查询。
+	Name string `json:"name,omitempty"`
+	// Disabled 标记按钮不可点，避免模型把「置灰」当成「选择器错了」反复重试。
+	Disabled  bool     `json:"disabled,omitempty"`
+	Method    string   `json:"method,omitempty"`
+	Arguments []string `json:"arguments,omitempty"`
 }
 
 // ──────────────────────────────────────────────
