@@ -65,9 +65,24 @@
   "selfHeal": true,
   // extractIframes: 抽取快照是否遍历 iframe,默认 false(遍历慢,也常带来噪声)。
   "extractIframes": false,
-  // Stagehand(browser_act / observe / extract)用的模型,填模型目录(llm.json)里的 CatalogID。
-  // 不写 = 跟随发起调用的 Agent 当前的模型(推荐);环境变量 AIAGENT_BROWSER_MODEL 优先级最高。
-  // 想固定成某个模型时,取消下面其中一行的注释(只留一行),改完重启 goagent:
+  // ---------- 模型出口 ----------
+  // Stagehand(browser_act / observe / extract)需要一个模型。两种配法,优先级从高到低:
+  //
+  // 1) llm:插件自己的模型出口(推荐)。填了就直连 OpenAI 兼容接口,
+  //    不再需要宿主授予 llm 服务(inject 里可以去掉 llm)。
+  //    模型端点/密钥/名字属于部署配置,放在插件自己这里,宿主不必替插件保管 API key。
+  //
+  // "llm": {
+  //   "baseUrl": "https://api.deepseek.com/v1",   // OpenAI 兼容接口根地址
+  //   "apiKeyEnv": "DEEPSEEK_API_KEY",            // 推荐:从环境变量读密钥
+  //   "apiKey": "",                                // 或直接写(不推荐,会落盘)
+  //   "model": "deepseek-chat",
+  //   "providerType": "openai-compatible"          // 仅用于日志/诊断,可省略
+  // },
+  //
+  // 2) model:借用宿主的 llm 服务时,填模型目录(llm.json)里的 CatalogID。
+  //    不写 = 跟随发起调用的 Agent 当前的模型;环境变量 AIAGENT_BROWSER_MODEL 优先级最高。
+  //    要固定成某个模型时,取消下面其中一行的注释(只留一行),并确保插件配置里 inject 了 llm:
   // "model": "magpie/auto/auto",
   // "model": "magpie/kiro/grok-4.7",
   "args": []

@@ -2,7 +2,9 @@
 //
 // browser 完全由插件提供,宿主不为它做任何适配,只走插件协议:
 //   - 工具集来自 browser.Manager.Register(与进程内版本同一个来源),Effect/超时/串行按工具实际声明转发;
-//   - Stagehand 需要的模型调用经宿主的 llm 服务(host/llmGenerate);
+//   - Stagehand 需要的模型调用：browser.json 里配了 llm 就由插件自己直连 OpenAI 兼容接口；
+//     没配才回退到宿主的 llm 服务(host/llmGenerate)。模型端点/密钥/名字属于部署配置，
+//     不应当成插件对宿主的能力依赖；
 //   - 每次调用的 RequestScope 由 CallContext 还原(会话、用户、任务、工作区),browser 按它隔离页面;
 //   - 截图等附件以字节随结果返回,由宿主存进附件库;
 //   - flowsDir 经 fsscope 申请只读根,让会话能读回生成的 flow 文件;
@@ -24,6 +26,7 @@ import (
 
 	"gitee.com/meng-cl/goagent/agent"
 	"gitee.com/meng-cl/goagent/llm"
+	"gitee.com/meng-cl/goagent/llm/provider/openai"
 	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
 	"gitee.com/meng-cl/goagent/plugins/proto/pluginv1"
 	"gitee.com/meng-cl/goagent/plugins/sdk"
@@ -101,13 +104,16 @@ func (p *plugin) setup(ctx context.Context, h *sdk.Handshake) ([]sdk.Tool, error
 		p.log().Info("browser config is disabled, no tools provided", "config", path)
 		return nil, nil
 	}
-	if !h.HasService("llm") {
-		return nil, errors.New(`browser needs the "llm" service (add it to inject in the plugin config)`)
+	// 模型出口：browser.json 里配了 llm 就用插件自己的；否则回退到宿主的 llm 服务。
+	// 这样"模型端点/密钥/名字"是部署配置，不再是插件对宿主的能力依赖。
+	generate, err := p.buildGenerate(cfg, h)
+	if err != nil {
+		return nil, err
 	}
 
 	mgr, err := browser.New(cfg, browser.Deps{
 		Driver:   p.opts.NewDriver(),
-		Generate: hostGenerate(h.Host, modelID(cfg.Model)),
+		Generate: generate,
 		Logger:   p.log(),
 	})
 	if err != nil {
@@ -254,6 +260,50 @@ func resultToSDK(r agent.ToolResult) *sdk.Result {
 		})
 	}
 	return out
+}
+
+// buildGenerate 决定 Stagehand 的模型从哪来，优先级：
+//
+//  1. browser.json 的 llm（baseUrl + model，密钥可来自 apiKey 或 apiKeyEnv）：
+//     插件自己直连，不需要宿主授予 llm 服务；
+//  2. 宿主 llm 服务（配置行 inject: [llm]）：由宿主按模型目录解析 provider，
+//     插件只需给模型 id（空 = 跟随发起调用的 Agent）；
+//  3. 两者都没有：报错，并把两条路都写出来，省得用户去翻文档。
+//
+// 为什么把 1 放在最前：模型的端点、密钥、名字是部署配置，属于插件自己。放进宿主会带来
+// 三个副作用——插件离不开宿主、宿主必须把 API key 递给任何拿到 llm 授权的插件、
+// 模型选择被宿主目录锁死。
+func (p *plugin) buildGenerate(cfg browser.Config, h *sdk.Handshake) (browser.GenerateFunc, error) {
+	if c := cfg.LLM; c != nil && strings.TrimSpace(c.BaseURL) != "" {
+		apiKey := strings.TrimSpace(c.APIKey)
+		if apiKey == "" && strings.TrimSpace(c.APIKeyEnv) != "" {
+			apiKey = strings.TrimSpace(os.Getenv(c.APIKeyEnv))
+			if apiKey == "" {
+				return nil, fmt.Errorf("browser.json llm.apiKeyEnv %q 指向的环境变量为空", c.APIKeyEnv)
+			}
+		}
+		if apiKey == "" {
+			return nil, errors.New("browser.json llm 需要 apiKey 或 apiKeyEnv")
+		}
+		if strings.TrimSpace(c.Model) == "" {
+			return nil, errors.New("browser.json llm.model 为空")
+		}
+		providerType := strings.TrimSpace(c.ProviderType)
+		if providerType == "" {
+			providerType = "openai-compatible"
+		}
+		prov := openai.New(pluginName, strings.TrimSpace(c.BaseURL), apiKey)
+		p.log().Info("Stagehand 使用插件自带的模型出口",
+			"baseUrl", c.BaseURL, "model", c.Model, "providerType", providerType)
+		return browser.NewGenerate(func() (browser.Model, error) {
+			return browser.Model{Provider: prov, Model: c.Model, ProviderType: providerType}, nil
+		}), nil
+	}
+	if h.HasService("llm") {
+		p.log().Info("Stagehand 使用宿主的 llm 服务", "model", cfg.Model)
+		return hostGenerate(h.Host, modelID(cfg.Model)), nil
+	}
+	return nil, errors.New(`browser 需要模型出口：在 browser.json 里配 llm.baseUrl / llm.apiKey（或 apiKeyEnv） / llm.model，或给插件授予 llm 服务（inject: [llm]）`)
 }
 
 // hostGenerate 是 Stagehand 用的生成函数:结构化输出的提示词约束与修复仍由 browser.NewGenerate

@@ -451,7 +451,9 @@ func TestDisabledConfigProvidesNoTools(t *testing.T) {
 
 func TestStartFailsWithoutLLMOrWithBadConfig(t *testing.T) {
 	e := newEnv(t)
-	if _, err := e.start("1", e.writeConfig(true), "tools"); err == nil || !strings.Contains(err.Error(), `"llm" service`) {
+	// 既没配 browser.json 的 llm、也没注入 llm 服务:错误里要把两条路都写出来。
+	if _, err := e.start("1", e.writeConfig(true), "tools"); err == nil ||
+		!strings.Contains(err.Error(), "browser.json") || !strings.Contains(err.Error(), "llm") {
 		t.Fatalf("without llm: %v", err)
 	}
 	if _, err := e.start("1", filepath.Join(e.dir, "missing.json"), "tools", "llm"); err == nil {
@@ -459,6 +461,31 @@ func TestStartFailsWithoutLLMOrWithBadConfig(t *testing.T) {
 	}
 	if n := len(e.reg.List()); n != 0 {
 		t.Fatalf("%d tools left after failed starts", n)
+	}
+}
+
+// TestLocalLLMConfigNeedsNoHostService 验证模型配置解耦:
+// browser.json 里配了 llm 之后,插件不再要求宿主授予 llm 服务。
+func TestLocalLLMConfigNeedsNoHostService(t *testing.T) {
+	e := newEnv(t)
+	cfg := map[string]any{
+		"enabled": true, "headless": true, "flowsDir": e.flowsDir, "maxPages": 4,
+		"llm": map[string]any{
+			// 端口 1 连不通,但这里只建 provider、不发请求,所以启动不该失败。
+			"baseUrl": "http://127.0.0.1:1/v1",
+			"apiKey":  "test-key",
+			"model":   "local-model",
+		},
+	}
+	b, _ := json.Marshal(cfg)
+	path := filepath.Join(e.dir, "browser-local.json")
+	must(t, os.WriteFile(path, b, 0o644))
+
+	if _, err := e.start("1", path, "tools"); err != nil {
+		t.Fatalf("local llm config should not need the host llm service: %v", err)
+	}
+	if n := len(e.reg.List()); n == 0 {
+		t.Fatal("no tools registered")
 	}
 }
 

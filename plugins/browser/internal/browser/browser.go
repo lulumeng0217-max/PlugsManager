@@ -106,7 +106,33 @@ type Config struct {
 
 	// Model 是 Stagehand 使用的模型（CatalogID）。空表示沿用 goagent 默认模型；
 	// 该字段由组合根消费，browser 包本身不解析模型配置。
+	//
+	// 注意：它只在「借用宿主 llm 服务」时生效。想彻底解耦（插件自己配端点/密钥/模型名），
+	// 用下面的 LLM，那样连 model 都不用看。
 	Model string `json:"model"`
+
+	// LLM 是插件自己的模型出口。填了就不依赖宿主的 llm 服务：
+	// 插件直接按 baseUrl / apiKey / model 调 OpenAI 兼容接口，不再经过 host/llmGenerate。
+	//
+	// 为什么要有它：模型的端点、密钥、名字是部署配置，属于插件自己；把它塞进宿主会带来
+	// 三个问题——插件离不开宿主、宿主必须把 API key 递给任何拿到 llm 授权的插件、
+	// 模型选择被宿主目录锁死。nil 时回退到宿主 llm 服务（兼容旧配置）。
+	LLM *LLMConfig `json:"llm"`
+}
+
+// LLMConfig 是插件自带的模型配置（OpenAI 兼容）。
+type LLMConfig struct {
+	// BaseURL 是 OpenAI 兼容接口的根地址，例如 https://api.deepseek.com/v1。
+	// 为空表示不启用（回退到宿主 llm 服务）。
+	BaseURL string `json:"baseUrl"`
+	// APIKey 直接写在配置里；不推荐，能读环境变量就用 APIKeyEnv。
+	APIKey string `json:"apiKey"`
+	// APIKeyEnv 从环境变量读密钥（优先于 APIKey 为空时才用）。
+	APIKeyEnv string `json:"apiKeyEnv"`
+	// Model 是模型名，例如 deepseek-chat。
+	Model string `json:"model"`
+	// ProviderType 只用于诊断与日志，默认 "openai-compatible"。
+	ProviderType string `json:"providerType"`
 }
 
 // ElectronConfig 是 attach 模式（桌面壳右侧 Dock）的配置。
