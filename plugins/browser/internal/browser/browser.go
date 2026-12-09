@@ -18,6 +18,14 @@ import (
 type Config struct {
 	Enabled bool `json:"enabled"`
 
+	// Mode 决定浏览器跑在哪：
+	//   - auto（默认）：有桌面壳的 Dock 接口就 attach，否则启动独立 Chrome；
+	//   - local：始终启动独立 Chrome；
+	//   - electron：只 attach 桌面壳的 Dock，失败直接报错（不静默起第二个浏览器）。
+	Mode string `json:"mode"`
+	// Electron 配置 attach 模式下的桌面壳细节。
+	Electron ElectronConfig `json:"electron"`
+
 	// ExecutablePath 为空时由驱动自动查找 Chrome；找不到 Chrome 会返回明确错误，
 	// 调用方可以用 Edge 的路径兜底（Stagehand 自身只自动找 Chrome）。
 	ExecutablePath string `json:"executablePath"`
@@ -101,6 +109,21 @@ type Config struct {
 	Model string `json:"model"`
 }
 
+// ElectronConfig 是 attach 模式（桌面壳右侧 Dock）的配置。
+type ElectronConfig struct {
+	// ControlURL / Token 覆盖 GOAGENT_SHELL_CONTROL / GOAGENT_SHELL_TOKEN。
+	// 一般不用填：桌面壳拉起 Go 后端时会注入这两个环境变量，插件进程继承。
+	ControlURL string `json:"controlUrl"`
+	Token      string `json:"token"`
+	// Partition 只是文档/诊断用，标签由壳创建，插件不直接碰分区。
+	Partition string `json:"partition"`
+	// ExtensionID 覆盖壳返回的 Stagehand 扩展 ID。
+	ExtensionID string `json:"extensionId"`
+	// CloseTabsOnSessionEnd 控制 browser_close / 会话结束时是否连 Dock 标签一起关。
+	// 默认 false：标签留着给人看，登录态也保留；下次 attach 会重新看到它们。
+	CloseTabsOnSessionEnd *bool `json:"closeTabsOnSessionEnd"`
+}
+
 // Duration 让 JSON 既能写 "15m"，也能写毫秒数字。
 type Duration time.Duration
 
@@ -151,6 +174,23 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 // 组合根可以用它配合环境变量在没有配置文件时启用浏览器。
 func DefaultConfig() Config { return Config{}.withDefaults() }
 
+// AttachMode 返回归一后的运行模式：auto / local / electron。
+func (c Config) AttachMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.Mode)) {
+	case "electron", "attach", "dock":
+		return "electron"
+	case "local", "chrome":
+		return "local"
+	default:
+		return "auto"
+	}
+}
+
+// CloseTabsOnSessionEndEnabled 报告会话结束时是否关闭 Dock 标签，默认 false。
+func (c Config) CloseTabsOnSessionEndEnabled() bool {
+	return c.Electron.CloseTabsOnSessionEnd != nil && *c.Electron.CloseTabsOnSessionEnd
+}
+
 // FeedScreenshots 返回截图是否回灌模型，默认 true。
 // 真正的出网判断在 agent 层：模型不支持视觉时标记会被忽略。
 func (c Config) FeedScreenshots() bool {
@@ -198,6 +238,16 @@ func LoadConfig(path string) (Config, error) {
 }
 
 func (c Config) withDefaults() Config {
+	if strings.TrimSpace(c.Mode) == "" {
+		c.Mode = "auto"
+	}
+	if strings.TrimSpace(c.Electron.Partition) == "" {
+		c.Electron.Partition = "persist:goagent-browser"
+	}
+	if c.Electron.CloseTabsOnSessionEnd == nil {
+		disabled := false
+		c.Electron.CloseTabsOnSessionEnd = &disabled
+	}
 	if c.DownloadsDir == "" {
 		c.DownloadsDir = defaultDownloadsDir()
 	}

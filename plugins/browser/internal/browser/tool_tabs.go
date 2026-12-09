@@ -40,7 +40,7 @@ func (*TabsTool) Description() string {
 	return "管理浏览器标签页：list 列出所有页面（含 page_id、标题、URL、label、是否活跃），" +
 		"new 新建标签（可带 url / label），switch 切换活跃标签，close 关闭标签。" +
 		"多页面任务里先用 new 为每个功能开一个 tab，再在 browser_* 工具里用 page_id 指定。" +
-		"浏览器是独立的本地 Chrome 窗口，用户可以看到并接管。"
+		"标签显示在桌面应用右侧的 Dock（没有桌面壳时是独立的本地 Chrome 窗口），用户可以看到并接管。"
 }
 
 func (*TabsTool) Schema() json.RawMessage { return tabsSchema }

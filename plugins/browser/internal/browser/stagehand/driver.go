@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sh "github.com/browserbase/stagehand/packages/sdk-go/v4"
@@ -59,11 +60,37 @@ func NewDriver(opts Options) *Driver {
 	return &Driver{logger: logger}
 }
 
-// Launch 启动本地 Chrome 并创建 Stagehand 客户端。
+// Launch 建立浏览器运行时。
+//
+// Mode=local 启动独立 Chrome；Mode=electron 只 attach 桌面壳的 Dock；
+// Mode=auto（默认）优先 attach，壳不可用时回退独立 Chrome。
 func (d *Driver) Launch(ctx context.Context, cfg browser.LaunchConfig) (browser.Runtime, error) {
 	if cfg.Generate == nil {
 		return nil, errors.New("stagehand: 未配置模型回调（browser.Deps.Generate），无法启动")
 	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode != "local" {
+		if cfg.Panel == nil {
+			if mode == "electron" {
+				return nil, errors.New("stagehand: mode=electron 但没有壳环境（GOAGENT_SHELL_CONTROL / GOAGENT_SHELL_TOKEN 未设置）")
+			}
+		} else if err := cfg.Panel.Available(ctx); err != nil {
+			if mode == "electron" {
+				return nil, fmt.Errorf("stagehand: 连接桌面壳 Dock 失败: %w", err)
+			}
+			d.logger.Warn("桌面壳 Dock 不可用，回退独立 Chrome", "err", err)
+		} else {
+			return d.launchAttached(ctx, cfg)
+		}
+	}
+	return d.launchLocal(ctx, cfg)
+}
+
+// launchLocal 启动独立 Chrome（原有行为）。
+func (d *Driver) launchLocal(ctx context.Context, cfg browser.LaunchConfig) (browser.Runtime, error) {
 	// Chrome 对相对 --user-data-dir 的处理是“启动但不可用”：不写 profile、
 	// 不开调试端口。提前报清楚的错误，避免白等一轮超时。
 	if cfg.UserDataDir != "" && !filepath.IsAbs(cfg.UserDataDir) {
@@ -88,24 +115,7 @@ func (d *Driver) Launch(ctx context.Context, cfg browser.LaunchConfig) (browser.
 		return nil, fmt.Errorf("stagehand: 启动 Chrome 失败（可用 executablePath 指定 Chrome/Edge，或用 headless=true 排查）: %w", err)
 	}
 
-	createOpts := sh.CreateOptions{
-		Browser:  bs,
-		Generate: wrapGenerate(cfg.Generate),
-		Logging: &sh.StagehandClientLoggingConfig{
-			Level: sh.StagehandClientLogLevelWarn,
-		},
-	}
-	// selfHeal 是实例级开关：回放的 Action 选择器失效时，Stagehand 重新推理
-	// 一次再重试。flow 自己有 fallback.act 兜底，这条主要给 browser_act
-	// 的 selector 确定性路径用（否则页面小改一次就是硬失败）。
-	selfHeal := cfg.SelfHeal
-	createOpts.SelfHeal = &selfHeal
-	if cfg.DOMSettleTimeout > 0 {
-		ms := int(cfg.DOMSettleTimeout / time.Millisecond)
-		createOpts.DOMSettleTimeoutMs = &ms
-	}
-
-	client, err := sh.Create(ctx, createOpts)
+	client, err := sh.Create(ctx, d.createOptions(cfg, bs))
 	if err != nil {
 		_ = bs.Close(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("stagehand: 初始化失败: %w", err)
@@ -129,6 +139,83 @@ func (d *Driver) Launch(ctx context.Context, cfg browser.LaunchConfig) (browser.
 	}, nil
 }
 
+// launchAttached 接管桌面壳（Electron）里的 Dock 浏览器。
+//
+// 与本地模式的区别都集中在「页面从哪来」：
+//   - 扩展由壳装进 persist:goagent-browser，扩展 ID 也由壳给；
+//   - 新标签由壳建 WebContentsView，插件只认领 targetId；
+//   - Close 只断开 SDK 客户端，绝不发 Browser.close（那会退出整个 Electron）。
+func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (browser.Runtime, error) {
+	info, err := cfg.Panel.Info(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("stagehand: 读取 Dock 状态失败: %w", err)
+	}
+	extensionID := strings.TrimSpace(cfg.ElectronExtensionID)
+	if extensionID == "" {
+		extensionID = strings.TrimSpace(info.ExtensionID)
+	}
+	if extensionID == "" {
+		return nil, errors.New("stagehand: 桌面壳没有加载 Stagehand 扩展")
+	}
+	if info.CDPPort <= 0 {
+		return nil, errors.New("stagehand: 桌面壳没有开启 CDP 调试端口（SHELL_CDP=0？）")
+	}
+
+	cdpURL := fmt.Sprintf("http://127.0.0.1:%d", info.CDPPort)
+	bs, err := sh.ConnectLocalBrowser(ctx, sh.LocalBrowserConnectOptions{
+		CDPURL: cdpURL, ExtensionID: extensionID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("stagehand: 连接桌面壳 CDP 失败（扩展 %s）: %w", extensionID, err)
+	}
+
+	client, err := sh.Create(ctx, d.createOptions(cfg, bs))
+	if err != nil {
+		return nil, fmt.Errorf("stagehand: 初始化失败: %w", err)
+	}
+	bc, err := bs.Context()
+	if err != nil {
+		_ = client.Close(context.WithoutCancel(ctx))
+		return nil, fmt.Errorf("stagehand: 取浏览器上下文失败: %w", err)
+	}
+
+	d.logger.Info("已接管桌面壳 Dock 浏览器", "extensionId", extensionID, "cdpPort", info.CDPPort)
+	return &runtime{
+		client:          client,
+		browser:         bs,
+		ctx:             bc,
+		logger:          d.logger,
+		gen:             cfg.Generate,
+		maxExtractChars: cfg.MaxExtractChars,
+		includeIframes:  cfg.IncludeIframes,
+		attach:          true,
+		panel:           cfg.Panel,
+		targetToTab:     make(map[string]string),
+		pinnedTabs:      make(map[string]bool),
+	}, nil
+}
+
+// createOptions 是本地与 attach 共用的 Stagehand 客户端参数。
+func (d *Driver) createOptions(cfg browser.LaunchConfig, bs *sh.Browser) sh.CreateOptions {
+	opts := sh.CreateOptions{
+		Browser:  bs,
+		Generate: wrapGenerate(cfg.Generate),
+		Logging: &sh.StagehandClientLoggingConfig{
+			Level: sh.StagehandClientLogLevelWarn,
+		},
+	}
+	// selfHeal 是实例级开关：回放的 Action 选择器失效时，Stagehand 重新推理
+	// 一次再重试。flow 自己有 fallback.act 兜底，这条主要给 browser_act
+	// 的 selector 确定性路径用（否则页面小改一次就是硬失败）。
+	selfHeal := cfg.SelfHeal
+	opts.SelfHeal = &selfHeal
+	if cfg.DOMSettleTimeout > 0 {
+		ms := int(cfg.DOMSettleTimeout / time.Millisecond)
+		opts.DOMSettleTimeoutMs = &ms
+	}
+	return opts
+}
+
 type runtime struct {
 	client          *sh.Stagehand
 	browser         *sh.Browser
@@ -137,11 +224,26 @@ type runtime struct {
 	gen             browser.GenerateFunc
 	maxExtractChars int
 	includeIframes  bool
+
+	// attach 表示接管的是桌面壳 Dock；页面来自壳，Close 不能关浏览器。
+	attach bool
+	panel  *browser.PanelHost
+
+	mu          sync.Mutex
+	activeID    string
+	targetToTab map[string]string
+	// pinnedTabs 是本运行时通过 pin 接口保护过的 Dock 标签；
+	// 运行时关闭时只释放自己 pin 的，避免误伤别的会话。
+	pinnedTabs map[string]bool
+	newPageMu  sync.Mutex
 }
 
 var _ browser.Runtime = (*runtime)(nil)
 
 func (r *runtime) NewPage(ctx context.Context, url string) (browser.Page, error) {
+	if r.attach {
+		return r.newAttachedPage(ctx, url)
+	}
 	var (
 		p   *sh.Page
 		err error
@@ -157,10 +259,142 @@ func (r *runtime) NewPage(ctx context.Context, url string) (browser.Page, error)
 	return r.wrap(p), nil
 }
 
+// newAttachedPage 让壳开一个 Dock 标签，再在 SDK 的页面列表里认领它。
+//
+// targetId 是壳建 view 时认领到的 CDP target；实测 Stagehand 的 page_id 就是
+// targetId，所以直接按它匹配。壳偶尔拿不到 targetId 时退回「新出现的唯一页面」。
+func (r *runtime) newAttachedPage(ctx context.Context, rawURL string) (browser.Page, error) {
+	r.newPageMu.Lock()
+	defer r.newPageMu.Unlock()
+
+	before := map[string]bool{}
+	if pages, err := r.ctx.Pages(ctx); err == nil {
+		for _, p := range pages {
+			before[p.PageID()] = true
+		}
+	}
+
+	url := strings.TrimSpace(rawURL)
+	if url == "" {
+		url = "about:blank"
+	}
+	tab, err := r.panel.OpenTab(ctx, url)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	r.remember(tab.TargetID, tab.ID)
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		pages, err := r.ctx.Pages(ctx)
+		if err != nil {
+			return nil, wrapErr(err)
+		}
+		if tab.TargetID != "" {
+			for _, p := range pages {
+				if p.PageID() == tab.TargetID {
+					// 自动化正在用这个标签：让壳的 LRU 不要休眠它。
+					r.pinTab(ctx, tab.ID, true)
+					r.setActive(p.PageID())
+					return r.wrap(p), nil
+				}
+			}
+		} else {
+			fresh := make([]*sh.Page, 0, 1)
+			for _, p := range pages {
+				if !before[p.PageID()] {
+					fresh = append(fresh, p)
+				}
+			}
+			if len(fresh) == 1 {
+				r.remember(fresh[0].PageID(), tab.ID)
+				r.pinTab(ctx, tab.ID, true)
+				r.setActive(fresh[0].PageID())
+				return r.wrap(fresh[0]), nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf(
+				"stagehand: Dock 标签已打开（tab=%s target=%s），但 SDK 没有看到对应的页面；"+
+					"检查扩展是否加载、页面是否被策略拦截",
+				tab.ID, tab.TargetID)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, wrapErr(ctx.Err())
+		case <-time.After(120 * time.Millisecond):
+		}
+	}
+}
+
+func (r *runtime) remember(targetID, tabID string) {
+	if targetID == "" || tabID == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.targetToTab == nil {
+		r.targetToTab = make(map[string]string)
+	}
+	r.targetToTab[targetID] = tabID
+	r.activeID = targetID
+	r.mu.Unlock()
+}
+
+func (r *runtime) setActive(targetID string) {
+	r.mu.Lock()
+	r.activeID = targetID
+	r.mu.Unlock()
+}
+
+// pinTab 给 Dock 标签打 / 撤「自动化在用」标记。失败不影响主流程：
+// 旧壳没有这个接口时，LRU 只会更保守地不动刚用过的标签。
+func (r *runtime) pinTab(ctx context.Context, tabID string, pinned bool) {
+	if !r.attach || r.panel == nil || tabID == "" {
+		return
+	}
+	if err := r.panel.PinTab(context.WithoutCancel(ctx), tabID, pinned); err != nil {
+		return
+	}
+	r.mu.Lock()
+	if r.pinnedTabs == nil {
+		r.pinnedTabs = make(map[string]bool)
+	}
+	if pinned {
+		r.pinnedTabs[tabID] = true
+	} else {
+		delete(r.pinnedTabs, tabID)
+	}
+	r.mu.Unlock()
+}
+
+func (r *runtime) tabFor(targetID string) string {
+	r.mu.Lock()
+	tabID := r.targetToTab[targetID]
+	r.mu.Unlock()
+	if tabID != "" {
+		return tabID
+	}
+	if r.panel == nil {
+		return ""
+	}
+	tabs, err := r.panel.Tabs(context.Background())
+	if err != nil {
+		return ""
+	}
+	for _, tab := range tabs {
+		if tab.TargetID == targetID {
+			r.remember(targetID, tab.ID)
+			return tab.ID
+		}
+	}
+	return ""
+}
+
 func (r *runtime) wrap(p *sh.Page) browser.Page {
 	return &page{
 		p:               p,
 		client:          r.client,
+		rt:              r,
 		gen:             r.gen,
 		maxExtractChars: r.maxExtractChars,
 		includeIframes:  r.includeIframes,
@@ -171,6 +405,31 @@ func (r *runtime) Pages(ctx context.Context) ([]browser.Page, error) {
 	pages, err := r.ctx.Pages(ctx)
 	if err != nil {
 		return nil, wrapErr(err)
+	}
+	if r.attach {
+		// 只把 Dock 里的网页标签交给 Manager。Electron 的聊天 UI、顶栏、
+		// 扩展 offscreen 页也在 target 列表里，不挡掉的话模型会去点应用自己。
+		tabs, err := r.panel.Tabs(ctx)
+		if err != nil {
+			return nil, wrapErr(err)
+		}
+		allowed := make(map[string]string, len(tabs))
+		for _, tab := range tabs {
+			if tab.TargetID != "" {
+				allowed[tab.TargetID] = tab.ID
+			}
+		}
+		r.mu.Lock()
+		r.targetToTab = allowed
+		r.mu.Unlock()
+
+		out := make([]browser.Page, 0, len(pages))
+		for _, p := range pages {
+			if _, ok := allowed[p.PageID()]; ok {
+				out = append(out, r.wrap(p))
+			}
+		}
+		return out, nil
 	}
 	out := make([]browser.Page, 0, len(pages))
 	for _, p := range pages {
@@ -183,6 +442,24 @@ func (r *runtime) Pages(ctx context.Context) ([]browser.Page, error) {
 }
 
 func (r *runtime) ActivePage(ctx context.Context) (browser.Page, error) {
+	if r.attach {
+		pages, err := r.Pages(ctx)
+		if err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		active := r.activeID
+		r.mu.Unlock()
+		for _, p := range pages {
+			if p.ID() == active {
+				return p, nil
+			}
+		}
+		if len(pages) > 0 {
+			return pages[0], nil
+		}
+		return nil, nil
+	}
 	p, err := r.ctx.ActivePage(ctx)
 	if err != nil {
 		return nil, wrapErr(err)
@@ -197,6 +474,13 @@ func (r *runtime) SetActivePage(ctx context.Context, p browser.Page) error {
 	sp, ok := p.(*page)
 	if !ok {
 		return errors.New("stagehand: SetActivePage 收到非本驱动的 page")
+	}
+	if r.attach {
+		r.setActive(sp.p.PageID())
+		if tabID := r.tabFor(sp.p.PageID()); tabID != "" {
+			return wrapErr(r.panel.ActivateTab(ctx, tabID))
+		}
+		return nil
 	}
 	return wrapErr(r.ctx.SetActivePage(ctx, sp.p))
 }
@@ -221,6 +505,11 @@ func (r *runtime) Metrics(ctx context.Context) (browser.Metrics, error) {
 // 导航也会被拦成 chrome-error 页），因此允许列表只适合完全可信的单站场景；
 // Manager 默认只用 blocked 列表。
 func (r *runtime) SetDomainPolicy(ctx context.Context, allowed, blocked []string) error {
+	if r.attach {
+		// attach 模式共用 Electron 的浏览器进程，网络级策略会连带影响聊天 UI
+		// 和扩展本身；导航层校验（Policy.Check）仍然生效，这里不动全局。
+		return nil
+	}
 	if len(allowed) == 0 && len(blocked) == 0 {
 		return wrapErr(r.ctx.SetDomainPolicy(ctx, nil))
 	}
@@ -241,6 +530,24 @@ func (r *runtime) Close(ctx context.Context) error {
 			)
 		}
 	}
+	if r.attach {
+		// 运行时销毁：先释放自己 pin 过的标签，之后它们可以正常参与 LRU。
+		r.mu.Lock()
+		pinned := make([]string, 0, len(r.pinnedTabs))
+		for tabID := range r.pinnedTabs {
+			pinned = append(pinned, tabID)
+		}
+		r.mu.Unlock()
+		for _, tabID := range pinned {
+			r.pinTab(ctx, tabID, false)
+		}
+		// 只断开 SDK 客户端。Browser.Close 会发 Browser.close，直接退出整个 Electron，
+		// 标签的生命周期归壳，绝不能在插件里关浏览器。
+		if r.client != nil {
+			return wrapErr(r.client.Close(ctx))
+		}
+		return nil
+	}
 	var errs []error
 	if r.client != nil {
 		if err := r.client.Close(ctx); err != nil {
@@ -255,9 +562,13 @@ func (r *runtime) Close(ctx context.Context) error {
 	return wrapErr(errors.Join(errs...))
 }
 
+// Attached 报告这个运行时是否接管桌面壳的 Dock（Manager 用它决定关闭语义）。
+func (r *runtime) Attached() bool { return r.attach }
+
 type page struct {
 	p      *sh.Page
 	client *sh.Stagehand
+	rt     *runtime
 	gen    browser.GenerateFunc
 
 	maxExtractChars int
@@ -326,6 +637,11 @@ func (p *page) scopeOptions(scope browser.Scope) (*sh.PageLocator, []*sh.PageLoc
 }
 
 func (p *page) Act(ctx context.Context, req browser.ActRequest) (browser.ActOutcome, error) {
+	// attach 模式先把标签带到前台：隐藏的 view 没有渲染帧，Stagehand 的
+	// 稳定性等待 / 动画判断会卡住（截图更是会一直不返回）。
+	if err := p.ensureTabActive(ctx); err != nil {
+		return browser.ActOutcome{}, err
+	}
 	instruction := strings.TrimSpace(req.Instruction)
 	opts := &sh.StagehandClientActOptions{Page: p.p}
 	if len(req.Variables) > 0 {
@@ -647,6 +963,9 @@ func selectorExpr(selJSON []byte) string {
 // Replay 按顺序把记录的动作交给 Stagehand 的 ObservedAction 回放：
 // 跳过推理、页面快照和 DOM settle；任意一步失败就整体失败，由调用方回落 fallback.act。
 func (p *page) Replay(ctx context.Context, actions []browser.ObserveAction) error {
+	if err := p.ensureTabActive(ctx); err != nil {
+		return err
+	}
 	for _, a := range actions {
 		selector := browser.NormalizeSelector(a.Selector)
 		if selector == "" {
@@ -1037,8 +1356,26 @@ func strPtr(v string) *string {
 }
 
 func (p *page) Screenshot(ctx context.Context, fullPage bool) ([]byte, error) {
+	// Electron 的隐藏 WebContentsView 没有可捕获的画面：CDP 的
+	// Page.captureScreenshot 不是报错，而是一直不返回（实测会拖到工具超时）。
+	// 所以截图前先把标签带到前台；本地 Chrome 不受影响。
+	if err := p.ensureTabActive(ctx); err != nil {
+		return nil, err
+	}
 	out, err := p.p.Screenshot(ctx, &sh.ScreenshotOptions{FullPage: &fullPage})
 	return out, wrapErr(err)
+}
+
+// ensureTabActive 在 attach 模式下把页面所在的 Dock 标签切到前台。
+func (p *page) ensureTabActive(ctx context.Context) error {
+	if p.rt == nil || !p.rt.attach || p.rt.panel == nil {
+		return nil
+	}
+	tabID := p.rt.tabFor(p.p.PageID())
+	if tabID == "" {
+		return nil
+	}
+	return wrapErr(p.rt.panel.ActivateTab(ctx, tabID))
 }
 
 // PDF 走 Chrome 打印管线导出当前文档；比整页长截图更适合做交付物。
@@ -1205,7 +1542,17 @@ func inViewport(pt, vp browser.Point) bool {
 	return pt.X >= 0 && pt.Y >= 0 && pt.X <= vp.X && pt.Y <= vp.Y
 }
 
-func (p *page) Close(ctx context.Context) error { return wrapErr(p.p.Close(ctx)) }
+func (p *page) Close(ctx context.Context) error {
+	if p.rt != nil && p.rt.attach {
+		tabID := p.rt.tabFor(p.p.PageID())
+		if tabID == "" {
+			// 标签已经被用户关掉（或壳重启过），没有可关的东西。
+			return nil
+		}
+		return wrapErr(p.rt.panel.CloseTab(ctx, tabID))
+	}
+	return wrapErr(p.p.Close(ctx))
+}
 
 func toVariables(in map[string]string) sh.Variables {
 	out := make(sh.Variables, len(in))

@@ -30,7 +30,8 @@ func (*CloseTool) Name() string { return "browser_close" }
 
 func (*CloseTool) Description() string {
 	return "关闭浏览器标签，或传 all=true 关闭本会话的全部标签。浏览器由同工作区的会话共用（共享登录态），" +
-		"只有没有其他会话在用时才会关闭 Chrome。关闭后再次调用 browser_open 会自动重新启动。"
+		"只有没有其他会话在用时才会关闭浏览器。Dock 模式下默认只关本会话认领的标签，用户手动开的标签不动；" +
+		"关闭后再次调用 browser_open 会自动打开新标签。"
 }
 
 func (*CloseTool) Schema() json.RawMessage { return closeSchema }

@@ -27,6 +27,13 @@ type Driver interface {
 
 // LaunchConfig 是 Manager 传给 Driver 的启动参数。
 type LaunchConfig struct {
+	// Mode 是 auto / local / electron；空等价 auto。
+	Mode string
+	// Panel 是桌面壳右侧 Dock 的控制客户端；nil 表示没有壳环境。
+	Panel *PanelHost
+	// ElectronExtensionID 覆盖壳返回的扩展 ID（一般留空，由壳给）。
+	ElectronExtensionID string
+
 	ExecutablePath      string
 	Headless            bool
 	UserDataDir         string

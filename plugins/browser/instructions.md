@@ -1,5 +1,5 @@
 ## Browsers
-- `browser_open` opens a URL in a visible local Chrome window. The first `browser_*` call starts Chrome; it is a separate window the user can watch and take over.
+- `browser_open` opens a URL in the desktop app's right-side Dock (without the app it opens a separate Chrome window). The first `browser_*` call creates the browser; the user can watch it.
 - Multiple browsers: `browser_open` 的 `slot`（1..maxBrowsers，默认 3）会拉起一只独立的 Chrome，profile 自动建在用户缓存目录下按工作区分桶的状态目录 `browser/<slot>`（不写进项目），cookie 和登录态互不影响。同一工作区的会话和子 Agent 共用同一个槽位的 Chrome（登录一次大家都能用），标签页按会话隔离。要同时测两个账号就分别用 `slot: 1` / `slot: 2`；之后所有工具只用返回的 `page_id`，不需要再传 slot。
 - The browser supports multiple tabs. Use `browser_tabs` with `operation=new` to give each job its own tab and a short `label` (for example `prices`, `checkout`), then pass that tab's `page_id` to the other browser tools. Omit `page_id` to use the current slot's active tab.
 - `browser_observe` lists actionable elements and is read-only. Use it before `browser_act` when you are unsure what can be clicked or which selector to use.
