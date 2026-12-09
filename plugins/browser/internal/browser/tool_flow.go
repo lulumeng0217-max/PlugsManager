@@ -20,7 +20,7 @@ var ErrFlowInvalid = errors.New("browser: invalid flow")
 var flowSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
-    "flow":     {"type": "string", "description": "flow 名（flows 目录下 <name>.flow.json）或绝对/相对路径"},
+    "flow":     {"type": "string", "description": "flow 名（先找工作区 flows/<name>.flow.json，再找全局 flows 目录）或绝对/相对路径"},
     "slot":     {"type": "integer", "minimum": 1, "description": "在哪个浏览器槽位执行；省略时用 flow 里的 slot，再省略用当前槽位"},
     "vars":     {"type": "object", "additionalProperties": {"type": "string"}, "description": "覆盖 flow 里 vars 的实参"},
     "dry_run":  {"type": "boolean", "description": "只校验 schema / 变量 / selector 是否存在，不点击不输入"},
@@ -70,7 +70,7 @@ func NewFlowTool(mgr *Manager) *FlowTool { return &FlowTool{mgr: mgr} }
 func (*FlowTool) Name() string { return "browser_flow" }
 
 func (*FlowTool) Description() string {
-	return "执行一份固化后的浏览器流程（flows/<name>.flow.json）。" +
+	return "执行一份固化后的浏览器流程（<name>.flow.json：先找工作区 flows/，再找全局 flows 目录；同名时工作区优先）。" +
 		"规则：每步先按记录的选择器确定性执行（0 推理），命中不了才用 fallback.act 推理一次，并把新选择器写进同名 lock 文件。" +
 		"返回每一步的 via（selector/act/cache）、耗时和 token；失败时带截图。" +
 		"执行前可用 dry_run=true 校验变量和选择器；不需要用户确认。"
@@ -134,7 +134,7 @@ func (m *Manager) RunFlow(ctx context.Context, req FlowRunRequest) (*FlowRunOutc
 	if strings.TrimSpace(req.Flow) == "" {
 		return nil, fmt.Errorf("%w: flow is required", ErrFlowInvalid)
 	}
-	path, err := m.resolveFlowPath(req.Flow)
+	path, err := m.resolveFlowPath(scopeOf(ctx).WorkspaceDir, req.Flow)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrFlowInvalid, err)
 	}
@@ -455,13 +455,40 @@ func (m *Manager) flowsDirPath() string {
 	return "flows"
 }
 
-// resolveFlowPath 依次尝试：绝对路径 → flowsDir/<name>[.flow.json] → 当前目录。
-func (m *Manager) resolveFlowPath(name string) (string, error) {
-	return ResolveFlowPath(m.flowsDirPath(), name)
+// WorkspaceFlowsDirName 是工作区里放 flow / lock 的目录名。
+//
+// 用普通目录而不是 .goagent/flows：隐藏目录会被 grep / glob 默认跳过，
+// 模型和人都要能直接搜到、编辑这些文件。
+const WorkspaceFlowsDirName = "flows"
+
+// WorkspaceFlowsDir 返回工作区的 flows 目录；workspaceDir 为空时返回空串。
+func WorkspaceFlowsDir(workspaceDir string) string {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return ""
+	}
+	return filepath.Join(workspaceDir, WorkspaceFlowsDirName)
 }
 
-// ResolveFlowPath 供 CLI / 工具复用：绝对路径 → flowsDir/<name>[.flow.json] → 当前目录。
+// resolveFlowPath 依次尝试：绝对路径 → 工作区 flows/ → 全局 flowsDir → 相对路径。
+func (m *Manager) resolveFlowPath(workspaceDir, name string) (string, error) {
+	return ResolveFlowPathIn(workspaceDir, m.flowsDirPath(), name)
+}
+
+// ResolveFlowPath 只查全局 flowsDir（不带工作区），保留给旧调用方。
 func ResolveFlowPath(flowsDir, name string) (string, error) {
+	return ResolveFlowPathIn("", flowsDir, name)
+}
+
+// ResolveFlowPathIn 供 CLI / 工具复用的 flow 查找：
+//
+//	绝对路径
+//	→ <workspace>/flows/<name>[.flow.json]（flow 跟项目走，可以直接编辑、进 git）
+//	→ <flowsDir>/<name>[.flow.json]（全局目录：旧 flow 和跨项目通用的 flow）
+//	→ <workspace>/<name>、当前目录下的相对路径
+//
+// 工作区优先：同名时工作区版本遮住全局版本。lock 由 LockPath 从命中的 flow 路径推导，
+// 所以总是和 flow 放在一起。
+func ResolveFlowPathIn(workspaceDir, flowsDir, name string) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", errors.New("缺少 flow 名称或路径")
@@ -469,16 +496,27 @@ func ResolveFlowPath(flowsDir, name string) (string, error) {
 	if flowsDir == "" {
 		flowsDir = "flows"
 	}
-	candidates := make([]string, 0, 4)
+	candidates := make([]string, 0, 8)
 	if filepath.IsAbs(name) {
 		candidates = append(candidates, name)
 	} else {
+		if wsFlows := WorkspaceFlowsDir(workspaceDir); wsFlows != "" {
+			candidates = append(candidates,
+				filepath.Join(wsFlows, name),
+				filepath.Join(wsFlows, name+".flow.json"),
+			)
+		}
 		candidates = append(candidates,
 			filepath.Join(flowsDir, name),
 			filepath.Join(flowsDir, name+".flow.json"),
-			name,
-			name+".flow.json",
 		)
+		if strings.TrimSpace(workspaceDir) != "" {
+			candidates = append(candidates,
+				filepath.Join(workspaceDir, name),
+				filepath.Join(workspaceDir, name+".flow.json"),
+			)
+		}
+		candidates = append(candidates, name, name+".flow.json")
 	}
 	for _, c := range candidates {
 		if st, err := os.Stat(c); err == nil && !st.IsDir() {

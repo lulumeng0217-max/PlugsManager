@@ -129,7 +129,7 @@ func TestFlowRecordBuildsSkeletonFromMessages(t *testing.T) {
 	}}
 	ctx := agent.WithDeps(flowToolContext(t), agent.Deps{Messages: store})
 
-	res, err := tool.Run(ctx, json.RawMessage(`{"name":"recorded"}`))
+	res, err := tool.Run(ctx, json.RawMessage(`{"name":"recorded","location":"global"}`))
 	if err != nil || res.IsError {
 		t.Fatalf("record: %v %+v", err, res)
 	}
@@ -205,11 +205,17 @@ func TestFlowRecordReturnsAbsolutePath(t *testing.T) {
 	if !filepath.IsAbs(data.Path) {
 		t.Fatalf("path 应为绝对路径: %q", data.Path)
 	}
-	if !strings.EqualFold(filepath.Dir(data.Path), filepath.Clean(dir)) {
-		t.Fatalf("path 不在 flows 目录: %q", data.Path)
+	// 默认写工作区：<workspace>/flows/<name>.flow.json，可以直接编辑；不写全局 flowsDir。
+	scope, _ := agent.ScopeFromContext(ctx)
+	ws := scope.WorkspaceDir
+	if !strings.EqualFold(filepath.Dir(data.Path), filepath.Join(ws, "flows")) {
+		t.Fatalf("path 应在工作区 flows/ 下: %q (workspace=%q)", data.Path, ws)
 	}
-	if data.InsideWorkspace {
-		t.Fatalf("临时 flows 目录不应被判定为工作区内")
+	if !data.InsideWorkspace {
+		t.Fatalf("默认录制应写在工作区内")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "aliased.flow.json")); err == nil {
+		t.Fatalf("默认录制不应写到全局 flowsDir")
 	}
 	if data.FallbackSteps != 1 {
 		t.Fatalf("fallbackSteps = %d, want 1", data.FallbackSteps)

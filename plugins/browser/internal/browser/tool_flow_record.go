@@ -16,7 +16,8 @@ import (
 var flowRecordSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
-    "name":       {"type": "string", "description": "生成的 flow 名（flows/<name>.flow.json）"},
+    "name":       {"type": "string", "description": "生成的 flow 名（<name>.flow.json）"},
+    "location":   {"type": "string", "enum": ["workspace", "global"], "description": "写到哪里：workspace（默认，工作区 flows/ 目录，可直接编辑、进 git）或 global（全局 flows 目录，跨项目共用）；当前没有工作区时自动用 global"},
     "session_id": {"type": "string", "description": "从哪个会话录制；省略用当前会话"},
     "limit":      {"type": "integer", "minimum": 1, "description": "只取最近 N 条可见消息"},
     "overwrite":  {"type": "boolean", "description": "已存在同名 flow 时覆盖"},
@@ -42,7 +43,7 @@ func (*FlowRecordTool) Description() string {
 		"录制范围：open（含 back/forward/reload）、带 selector 的 act（只有自然语言指令的 act 录成 fallback.act）、" +
 		"extract（带 schema/within/ignore/visual）、wait、upload、viewport、screenshot。" +
 		"失败的调用、坐标拖拽、多标签操作会跳过并在结果里说明原因；引用的 %变量% 以空值写进 flow.vars，回放时用 vars 传真实值。" +
-		"flow 写到配置的 flows 目录（通常在工作区之外），返回里给绝对路径，用 read_file 直接读该路径检查。" +
+		"flow 默认写到工作区的 flows/<name>.flow.json（可以直接 read_file / edit_file 收敛步骤），location=global 写到全局 flows 目录；返回里给绝对路径。" +
 		"默认会清洗：去掉截图、没有作用的导航/等待/视口、同一目标的重试点击，结果里列出删了什么；raw=true 原样录。" +
 		"生成后先用 dry_run 校验，再正式跑。"
 }
@@ -54,6 +55,7 @@ func (*FlowRecordTool) Effect() agent.Effect { return agent.EffectRead }
 func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolResult, error) {
 	var in struct {
 		Name      string `json:"name"`
+		Location  string `json:"location"`
 		SessionID string `json:"session_id"`
 		Limit     int    `json:"limit"`
 		Overwrite bool   `json:"overwrite"`
@@ -116,7 +118,11 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 		return agent.FailCode(agent.CodeInvalidArgs, "browser_flow_record: "+err.Error()), nil
 	}
 
-	path := filepath.Join(t.mgr.flowsDirPath(), name+".flow.json")
+	dir, location, err := t.recordDir(in.Location, scope.WorkspaceDir)
+	if err != nil {
+		return agent.FailCode(agent.CodeInvalidArgs, "browser_flow_record: "+err.Error()), nil
+	}
+	path := filepath.Join(dir, name+".flow.json")
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
 	}
@@ -128,8 +134,18 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 	if err != nil {
 		return agent.FailCode(agent.CodeInternal, "browser_flow_record: "+err.Error()), nil
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return toolError("browser_flow_record", err)
+	}
 	if err := writeFileAtomic(path, raw); err != nil {
 		return toolError("browser_flow_record", err)
+	}
+	// 写到工作区时，全局目录里的同名 flow 会被遮住：提醒一句，免得以为回放的是旧文件。
+	shadowed := ""
+	if location == "workspace" {
+		if _, err := os.Stat(filepath.Join(t.mgr.flowsDirPath(), name+".flow.json")); err == nil {
+			shadowed = filepath.Join(t.mgr.flowsDirPath(), name+".flow.json")
+		}
 	}
 
 	fallback := countFallbackSteps(f.Steps)
@@ -152,18 +168,50 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 	if len(f.Steps) > 20 {
 		content += "\n步骤较多（可能把探索期的动作也录进来了）：用 limit 只录最近 N 条消息，或删掉与目标流程无关的步骤。"
 	}
-	content += "\n路径是绝对路径；flows 目录默认在工作区之外，检查内容请直接 read_file 这个路径。"
+	if shadowed != "" {
+		content += "\n全局目录里有同名 flow（" + shadowed + "），之后按名字回放会用工作区这份。"
+	}
+	if location == "workspace" {
+		content += "\nflow 在工作区里，可以直接 read_file / edit_file 收敛步骤；lock 文件会在首次回放后写在它旁边。"
+	} else {
+		content += "\n路径是绝对路径；全局 flows 目录在工作区之外，检查内容请直接 read_file 这个路径。"
+	}
 	content += "\n先 dry_run=true 校验，再正式执行。"
 	return agent.ToolResult{
 		Content: content,
 		Data: mustJSON(map[string]any{
-			"flow": name, "path": path, "steps": len(f.Steps),
+			"flow": name, "path": path, "steps": len(f.Steps), "location": location,
 			"skipped": len(rec.Skipped), "skippedReasons": rec.Skipped,
 			"variables": rec.Variables, "fallbackSteps": fallback,
 			"cleaned": len(cleaned), "cleanedReasons": cleaned,
 			"insideWorkspace": insideDir(scope.WorkspaceDir, path),
 		}),
 	}, nil
+}
+
+// recordDir 决定录制写到哪个目录，返回目录和实际位置（workspace / global）。
+//
+// 默认写工作区：flow 跟项目走，人和模型都能直接编辑。没有工作区（CLI / 无作用域调用）
+// 时退回全局目录，而不是报错。显式要 workspace 但没有工作区才报错。
+func (t *FlowRecordTool) recordDir(location, workspaceDir string) (string, string, error) {
+	loc := strings.ToLower(strings.TrimSpace(location))
+	ws := WorkspaceFlowsDir(workspaceDir)
+	switch loc {
+	case "global":
+		return t.mgr.flowsDirPath(), "global", nil
+	case "workspace":
+		if ws == "" {
+			return "", "", fmt.Errorf("当前没有工作区，不能写到 workspace；改用 location=global")
+		}
+		return ws, "workspace", nil
+	case "":
+		if ws == "" {
+			return t.mgr.flowsDirPath(), "global", nil
+		}
+		return ws, "workspace", nil
+	default:
+		return "", "", fmt.Errorf("location 只能是 workspace 或 global，收到 %q", location)
+	}
 }
 
 // currentSessionAlias 兼容模型对「当前会话」的自然写法：省略 session_id 才是契约，

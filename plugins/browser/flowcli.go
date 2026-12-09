@@ -32,11 +32,12 @@ import (
 // 录制请在对话里用 browser_flow_record 工具。
 
 const flowUsage = `用法:
-  plugin-browser flow list
-  plugin-browser flow validate <flow> [--var k=v ...]
+  plugin-browser flow list [--workspace DIR]
+  plugin-browser flow validate <flow> [--var k=v ...] [--workspace DIR]
   plugin-browser flow run <flow> [--slot N] [--var k=v ...] [--dry-run] [--json] [--keep-tab] [--workspace DIR]
 
-flow 名对应 <flowsDir>/<name>.flow.json;也可以传绝对路径。
+flow 名先找 <workspace>/flows/<name>.flow.json,再找 <flowsDir>/<name>.flow.json;也可以传绝对路径。
+--workspace 默认是当前目录。
 独立运行时没有模型:需要模型兜底(fallback.act)的步骤会失败;录制请在对话里用 browser_flow_record。
 `
 
@@ -54,7 +55,7 @@ func (c flowCLI) run(args []string) int {
 	}
 	switch args[0] {
 	case "list":
-		return c.list()
+		return c.list(args[1:])
 	case "validate":
 		return c.validate(args[1:])
 	case "run":
@@ -76,26 +77,70 @@ func flowsDirOf(cfg browser.Config) string {
 	return cfg.FlowsDir
 }
 
-func (c flowCLI) list() int {
+// workspaceOrCwd 返回 --workspace 的值，省略时用当前目录。
+func workspaceOrCwd(v string) string {
+	if wd := strings.TrimSpace(v); wd != "" {
+		return wd
+	}
+	wd, _ := os.Getwd()
+	return wd
+}
+
+// listFlowFiles 按查找优先级列出 flow：工作区 flows/ 在前，全局目录里被同名遮住的不再列出。
+func listFlowFiles(workspaceDir, flowsDir string) (paths []string, origin map[string]string) {
+	origin = map[string]string{}
+	seen := map[string]bool{}
+	add := func(dir, label string) {
+		if dir == "" {
+			return
+		}
+		found, _ := filepath.Glob(filepath.Join(dir, "*.flow.json"))
+		sort.Strings(found)
+		for _, p := range found {
+			name := strings.ToLower(strings.TrimSuffix(filepath.Base(p), ".flow.json"))
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			origin[p] = label
+			paths = append(paths, p)
+		}
+	}
+	wsFlows := browser.WorkspaceFlowsDir(workspaceDir)
+	add(wsFlows, "workspace")
+	if abs, err := filepath.Abs(flowsDir); err != nil || wsFlows == "" || !strings.EqualFold(abs, filepath.Clean(wsFlows)) {
+		add(flowsDir, "global")
+	}
+	return paths, origin
+}
+
+func (c flowCLI) list(args []string) int {
+	fs := flag.NewFlagSet("flow list", flag.ContinueOnError)
+	fs.SetOutput(c.errOut)
+	workspace := fs.String("workspace", "", "工作区目录(默认当前目录)")
+	if pos, err := parseFlagsAndArgs(fs, args); err != nil || len(pos) != 0 {
+		fmt.Fprint(c.errOut, flowUsage)
+		return 2
+	}
 	cfg, _, err := resolveConfig("")
 	if err != nil {
 		return c.fail("加载浏览器配置失败", err)
 	}
 	dir := flowsDirOf(cfg)
-	paths, _ := filepath.Glob(filepath.Join(dir, "*.flow.json"))
-	sort.Strings(paths)
+	ws := workspaceOrCwd(*workspace)
+	paths, origin := listFlowFiles(ws, dir)
 	if len(paths) == 0 {
-		fmt.Fprintf(c.out, "没有 flow(目录 %s)\n", dir)
+		fmt.Fprintf(c.out, "没有 flow(目录 %s、%s)\n", browser.WorkspaceFlowsDir(ws), dir)
 		return 0
 	}
 	for _, p := range paths {
 		name := strings.TrimSuffix(filepath.Base(p), ".flow.json")
 		f, err := browser.LoadFlowFile(p)
 		if err != nil {
-			fmt.Fprintf(c.out, "%-24s 解析失败: %v\n", name, err)
+			fmt.Fprintf(c.out, "%-24s [%s] 解析失败: %v\n", name, origin[p], err)
 			continue
 		}
-		fmt.Fprintf(c.out, "%-24s %2d 步  %s\n", f.Name, len(f.Steps), f.Description)
+		fmt.Fprintf(c.out, "%-24s [%s] %2d 步  %s\n", f.Name, origin[p], len(f.Steps), f.Description)
 	}
 	return 0
 }
@@ -142,6 +187,7 @@ func (c flowCLI) validate(args []string) int {
 	fs.SetOutput(c.errOut)
 	var vars kvFlag
 	fs.Var(&vars, "var", "变量 k=v,可重复")
+	workspace := fs.String("workspace", "", "工作区目录(默认当前目录)")
 	pos, err := parseFlagsAndArgs(fs, args)
 	if err != nil || len(pos) != 1 {
 		fmt.Fprint(c.errOut, flowUsage)
@@ -151,7 +197,7 @@ func (c flowCLI) validate(args []string) int {
 	if err != nil {
 		return c.fail("加载浏览器配置失败", err)
 	}
-	path, err := browser.ResolveFlowPath(flowsDirOf(cfg), pos[0])
+	path, err := browser.ResolveFlowPathIn(workspaceOrCwd(*workspace), flowsDirOf(cfg), pos[0])
 	if err != nil {
 		return c.fail("找不到 flow", err)
 	}
@@ -182,7 +228,7 @@ func (c flowCLI) runFlow(args []string) int {
 	refresh := fs.Bool("refresh", false, "忽略 extract 缓存重新抽取")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
 	keepTab := fs.Bool("keep-tab", false, "跑完保留标签页")
-	workspace := fs.String("workspace", "", "工作区目录(profile 默认落在这里)")
+	workspace := fs.String("workspace", "", "工作区目录(默认当前目录;先找 <workspace>/flows/,profile 也默认落在这里)")
 	fs.Var(&vars, "var", "变量 k=v,可重复")
 	pos, err := parseFlagsAndArgs(fs, args)
 	if err != nil || len(pos) != 1 {
@@ -218,10 +264,7 @@ func (c flowCLI) runFlow(args []string) int {
 	closeMgr := func() { closeOnce.Do(func() { _ = mgr.Close() }) }
 	defer closeMgr()
 
-	wd := strings.TrimSpace(*workspace)
-	if wd == "" {
-		wd, _ = os.Getwd()
-	}
+	wd := workspaceOrCwd(*workspace)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	ctx = agent.WithScope(ctx, agent.RequestScope{SessionID: "flow-cli", UserID: "local", TaskID: "flow-cli", WorkspaceDir: wd})
