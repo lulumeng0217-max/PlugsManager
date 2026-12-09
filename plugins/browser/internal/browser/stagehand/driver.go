@@ -161,6 +161,11 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (
 	if info.CDPPort <= 0 {
 		return nil, errors.New("stagehand: 桌面壳没有开启 CDP 调试端口（SHELL_CDP=0？）")
 	}
+	shellVersion, pluginVersion := info.ExtensionVersion, bundledExtensionVersion()
+	if hint := extensionMismatch(shellVersion, pluginVersion); hint != "" {
+		// 小版本差异协议可能仍兼容，所以只告警，真正失败时再把原因拼进错误。
+		d.logger.Warn("Stagehand 扩展版本不一致", "shell", shellVersion, "plugin", pluginVersion, "hint", hint)
+	}
 
 	cdpURL := fmt.Sprintf("http://127.0.0.1:%d", info.CDPPort)
 	bs, client, err := d.initAttached(ctx, cfg, cdpURL, extensionID)
@@ -178,7 +183,7 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (
 		bs, client, err = d.initAttached(ctx, cfg, cdpURL, extensionID)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w%s", err, describeTargets(ctx, cdpURL))
+		return nil, fmt.Errorf("%w%s", withExtensionHint(err, shellVersion, pluginVersion), describeTargets(ctx, cdpURL))
 	}
 	bc, err := bs.Context()
 	if err != nil {
@@ -186,7 +191,7 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (
 		return nil, fmt.Errorf("stagehand: 取浏览器上下文失败: %w", err)
 	}
 
-	d.logger.Info("已接管桌面壳 Dock 浏览器", "extensionId", extensionID, "cdpPort", info.CDPPort)
+	d.logger.Info("已接管桌面壳 Dock 浏览器", "extensionId", extensionID, "extensionVersion", shellVersion, "cdpPort", info.CDPPort)
 	return &runtime{
 		client:          client,
 		browser:         bs,

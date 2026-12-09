@@ -22,7 +22,7 @@ func TestPanelHostInfoAndOpen(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true,
 				"data": map[string]any{
-					"enabled": true, "extensionId": "ext-1", "partition": "persist:goagent-browser", "cdpPort": 9222,
+					"enabled": true, "extensionId": "ext-1", "extensionVersion": "1.2.0", "partition": "persist:goagent-browser", "cdpPort": 9222,
 					"tabs": []map[string]any{{"id": "br-1", "targetId": "T1", "url": "https://example.com"}},
 				},
 			})
@@ -44,7 +44,7 @@ func TestPanelHostInfoAndOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Info: %v", err)
 	}
-	if !info.Enabled || info.ExtensionID != "ext-1" || info.CDPPort != 9222 || len(info.Tabs) != 1 || info.Tabs[0].TargetID != "T1" {
+	if !info.Enabled || info.ExtensionID != "ext-1" || info.ExtensionVersion != "1.2.0" || info.CDPPort != 9222 || len(info.Tabs) != 1 || info.Tabs[0].TargetID != "T1" {
 		t.Fatalf("info = %#v", info)
 	}
 	tab, err := host.OpenTab(context.Background(), "https://example.com")

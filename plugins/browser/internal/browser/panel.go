@@ -47,11 +47,13 @@ type PanelTab struct {
 
 // PanelInfo 是壳暴露的 Dock 状态。
 type PanelInfo struct {
-	Enabled     bool       `json:"enabled"`
-	ExtensionID string     `json:"extensionId"`
-	Partition   string     `json:"partition"`
-	CDPPort     int        `json:"cdpPort"`
-	Tabs        []PanelTab `json:"tabs"`
+	Enabled     bool   `json:"enabled"`
+	ExtensionID string `json:"extensionId"`
+	// ExtensionVersion 是壳装进去的扩展 manifest 版本；旧壳不返回，为空。
+	ExtensionVersion string     `json:"extensionVersion"`
+	Partition        string     `json:"partition"`
+	CDPPort          int        `json:"cdpPort"`
+	Tabs             []PanelTab `json:"tabs"`
 }
 
 // PanelHost 是 Dock 控制接口的客户端；零值可用（从环境变量取地址和 token）。
