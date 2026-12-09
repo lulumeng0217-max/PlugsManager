@@ -40,6 +40,8 @@ func (*OpenTool) Description() string {
 	return "打开一个网页或做前进/后退/刷新。第一次调用会在桌面应用右侧的 Dock 里打开浏览器" +
 		"（没有桌面壳时启动独立 Chrome 窗口；两种情况用户都能直接接管）。" +
 		"默认 navigation=goto 在当前槽位的活跃标签里打开 url；new_tab=true 会新开标签，page_id 指定标签。" +
+		"同一会话的标签会一直保留：先用 browser_tabs(list) 看已有标签，同站点同功能就传它的 page_id 复用，" +
+		"不同站点或要并排保留的另一个功能再用 new_tab=true。" +
 		"navigation=back / forward / reload 走标签历史或刷新，不需要 url。" +
 		"需要第二个浏览器（独立 cookie / 独立登录）时传 slot=2（最多 maxBrowsers 个槽位；Dock 模式只支持 1 个）；" +
 		"返回 page_id、标题和最终 URL，后续用 page_id 在 browser_act / browser_observe / browser_extract / browser_screenshot 里指定页面。"

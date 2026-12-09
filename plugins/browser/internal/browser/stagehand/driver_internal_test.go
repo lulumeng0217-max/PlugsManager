@@ -1,6 +1,8 @@
 package stagehand
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	sh "github.com/browserbase/stagehand/packages/sdk-go/v4"
@@ -29,5 +31,22 @@ func TestParseScrollPercent(t *testing.T) {
 		if ok && got != c.want {
 			t.Fatalf("parseScrollPercent(%q) = %#v, want %#v", c.args, got, c.want)
 		}
+	}
+}
+
+// TestExtensionStuck 只有「扩展单例卡住」这几类错误才值得重启扩展再试。
+func TestExtensionStuck(t *testing.T) {
+	cases := map[string]bool{
+		"stagehand: 初始化失败: Stagehand initialization is already in progress": true,
+		"stagehand: 初始化失败: A Stagehand instance is already initialized":     true,
+		"stagehand: 连接桌面壳 CDP 失败: connection refused":                        false,
+	}
+	for msg, want := range cases {
+		if got := extensionStuck(errors.New(msg)); got != want {
+			t.Errorf("extensionStuck(%q) = %v, want %v", msg, got, want)
+		}
+	}
+	if !extensionStuck(fmt.Errorf("stagehand: 初始化超过 20s 没有完成: %w", errInitTimeout)) {
+		t.Error("init timeout must count as stuck")
 	}
 }

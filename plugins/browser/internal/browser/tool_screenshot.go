@@ -2,7 +2,6 @@ package browser
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -79,10 +78,6 @@ func (t *ScreenshotTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 	if err != nil {
 		return toolError("browser_screenshot", err)
 	}
-	// 顺手在右侧 Dock 开一张截图标签（按 page_id 复用同一个标签）。
-	// 图片仍然照常作为附件回给模型/对话，这里只是给人一个常驻的查看入口。
-	// 超过 4 MB 的 PNG 跳过：base64 后可能撞上壳 8 MB 的请求体上限。
-	t.showInDock(ctx, h.ID, stamp, data)
 	res := agent.ToolResult{
 		Content: fmt.Sprintf("已截取页面截图（page_id=%s，full_page=%v）。", h.ID, in.FullPage),
 		Data:    mustJSON(map[string]any{"pageId": h.ID, "fullPage": in.FullPage}),
@@ -99,24 +94,4 @@ func (t *ScreenshotTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 		res = res.FeedToModel("image")
 	}
 	return res, nil
-}
-
-// showInDock 把截图推到桌面壳的右侧 Dock：base64 内联，不落盘；
-// 按 page_id 生成稳定 key，同一页面反复截图只刷新同一个标签。
-func (t *ScreenshotTool) showInDock(ctx context.Context, pageID, stamp string, data []byte) {
-	if t.mgr == nil || t.mgr.panel == nil || len(data) == 0 || len(data) > 4<<20 {
-		return
-	}
-	payload := map[string]any{
-		"kind":      "image",
-		"title":     "页面截图 " + stamp,
-		"key":       "screenshot:" + pageID,
-		"dataUrl":   "data:image/png;base64," + base64.StdEncoding.EncodeToString(data),
-		"mediaType": "image/png",
-		"size":      len(data),
-	}
-	if err := t.mgr.panel.OpenLocal(ctx, payload); err != nil {
-		// Dock 打不开不影响截图本身：附件照常返回给模型和对话。
-		t.mgr.logger.Warn("browser: 截图没能推到 Dock", "page", pageID, "err", err)
-	}
 }

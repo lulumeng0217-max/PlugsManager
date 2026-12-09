@@ -68,6 +68,15 @@ type Runtime interface {
 	Close(ctx context.Context) error
 }
 
+// TabOwners 是运行时的可选能力：把标签归属（会话 + label）记在宿主那边（桌面壳 Dock），
+// 插件或应用重启后 Manager 重新接管时据此恢复「哪个标签属于哪个会话」。
+// 独立 Chrome 没有地方存，不实现它，重启后标签本来也就没了。
+type TabOwners interface {
+	// PageOwner 返回最近一次 Pages() 同步到的归属；ok=false 表示宿主没有记录。
+	PageOwner(pageID string) (session, label string, ok bool)
+	SetPageOwner(ctx context.Context, pageID, session, label string) error
+}
+
 // Metrics 是一个浏览器实例的累计模型用量，用于会话结束时打一行成本日志。
 type Metrics struct {
 	PromptTokens      int

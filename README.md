@@ -9,8 +9,7 @@ goagent 官方插件的**源码仓库**。安装包与市场索引不在这里�
 ├── third_party/
 │   └── stagehand-sdk/  # 上游 SDK v4.3.0 的本地副本（只改了一处，见下）
 └── plugins/
-    ├── browser/      # 浏览器自动化插件（Stagehand + Chrome / 桌面 Dock）
-    └── desktop/      # 桌面窗口插件（open_window / close_window）
+    └── browser/      # 浏览器自动化插件（Stagehand + Chrome / 桌面 Dock）
 ```
 
 `third_party/stagehand-sdk` 是 `go.mod` 里 `replace github.com/browserbase/stagehand/packages/sdk-go/v4`

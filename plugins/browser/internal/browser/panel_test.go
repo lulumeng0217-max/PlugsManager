@@ -102,3 +102,25 @@ func TestPanelHostOpenLocal(t *testing.T) {
 		t.Fatalf("nil host error = %v, want errPanelUnavailable", err)
 	}
 }
+
+func TestPanelHostReloadExtension(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/dock/extension/reload" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"not found"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"extensionId": "ext-2"}})
+	}))
+	defer server.Close()
+
+	host := &PanelHost{BaseURL: server.URL, Token: "token"}
+	id, err := host.ReloadExtension(context.Background())
+	if err != nil || id != "ext-2" {
+		t.Fatalf("ReloadExtension = %q, %v", id, err)
+	}
+	var missing *PanelHost
+	if _, err := missing.ReloadExtension(context.Background()); !errors.Is(err, errPanelUnavailable) {
+		t.Fatalf("nil host error = %v, want errPanelUnavailable", err)
+	}
+}

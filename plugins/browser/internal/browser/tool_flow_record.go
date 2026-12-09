@@ -20,6 +20,7 @@ var flowRecordSchema = json.RawMessage(`{
     "session_id": {"type": "string", "description": "从哪个会话录制；省略用当前会话"},
     "limit":      {"type": "integer", "minimum": 1, "description": "只取最近 N 条可见消息"},
     "overwrite":  {"type": "boolean", "description": "已存在同名 flow 时覆盖"},
+    "raw":        {"type": "boolean", "description": "true 时不做清洗，按调用顺序原样录（默认会去掉截图、重复导航/等待/视口、同一目标的重试点击）"},
     "slot":       {"type": "integer", "minimum": 1, "description": "写进 flow 的默认槽位"}
   },
   "required": ["name"],
@@ -42,6 +43,7 @@ func (*FlowRecordTool) Description() string {
 		"extract（带 schema/within/ignore/visual）、wait、upload、viewport、screenshot。" +
 		"失败的调用、坐标拖拽、多标签操作会跳过并在结果里说明原因；引用的 %变量% 以空值写进 flow.vars，回放时用 vars 传真实值。" +
 		"flow 写到配置的 flows 目录（通常在工作区之外），返回里给绝对路径，用 read_file 直接读该路径检查。" +
+		"默认会清洗：去掉截图、没有作用的导航/等待/视口、同一目标的重试点击，结果里列出删了什么；raw=true 原样录。" +
 		"生成后先用 dry_run 校验，再正式跑。"
 }
 
@@ -56,6 +58,7 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 		Limit     int    `json:"limit"`
 		Overwrite bool   `json:"overwrite"`
 		Slot      int    `json:"slot"`
+		Raw       bool   `json:"raw"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return agent.FailCode(agent.CodeInvalidArgs, "browser_flow_record: "+err.Error()), nil
@@ -95,6 +98,16 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 
 	rec := BuildFlowFromMessages(msgs, name, in.Slot)
 	f := rec.Flow
+	var cleaned []string
+	if !in.Raw {
+		before := len(f.Steps)
+		f.Steps, cleaned = CleanFlowSteps(f.Steps, f.Start)
+		if len(f.Steps) != before {
+			// 被删的步骤里可能有变量引用：按剩下的步骤重算。
+			f.Vars = nil
+			rec.Variables = fillVariablePlaceholders(f)
+		}
+	}
 	if len(f.Steps) == 0 {
 		return agent.FailCode(agent.CodeInvalidArgs,
 			"browser_flow_record: 这段会话里没有可录制的动作（需要带 selector 的 browser_act 或 browser_extract）"), nil
@@ -128,6 +141,10 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 		content += fmt.Sprintf("\n这些变量回放时用 vars 传值（flow 里留空，避免把密码写进文件）：%s",
 			strings.Join(rec.Variables, ", "))
 	}
+	if len(cleaned) > 0 {
+		content += fmt.Sprintf("\n清洗掉的步骤（%d，raw=true 可保留）：\n- %s",
+			len(cleaned), strings.Join(capList(cleaned, 12), "\n- "))
+	}
 	if len(rec.Skipped) > 0 {
 		content += fmt.Sprintf("\n跳过的调用（%d）：\n- %s",
 			len(rec.Skipped), strings.Join(capList(rec.Skipped, 8), "\n- "))
@@ -143,6 +160,7 @@ func (t *FlowRecordTool) Run(ctx context.Context, args json.RawMessage) (agent.T
 			"flow": name, "path": path, "steps": len(f.Steps),
 			"skipped": len(rec.Skipped), "skippedReasons": rec.Skipped,
 			"variables": rec.Variables, "fallbackSteps": fallback,
+			"cleaned": len(cleaned), "cleanedReasons": cleaned,
 			"insideWorkspace": insideDir(scope.WorkspaceDir, path),
 		}),
 	}, nil

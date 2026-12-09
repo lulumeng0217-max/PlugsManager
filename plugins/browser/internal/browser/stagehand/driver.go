@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -162,16 +163,22 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (
 	}
 
 	cdpURL := fmt.Sprintf("http://127.0.0.1:%d", info.CDPPort)
-	bs, err := sh.ConnectLocalBrowser(ctx, sh.LocalBrowserConnectOptions{
-		CDPURL: cdpURL, ExtensionID: extensionID,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("stagehand: 连接桌面壳 CDP 失败（扩展 %s）: %w", extensionID, err)
+	bs, client, err := d.initAttached(ctx, cfg, cdpURL, extensionID)
+	if err != nil && extensionStuck(err) {
+		// 扩展里的运行时是单例：上一次初始化卡住、或上一个插件进程没关就退出了，
+		// 之后每次都会立刻报错。让壳重启扩展再试一次。
+		d.logger.Warn("Stagehand 扩展状态异常，重新加载扩展后重试", "err", err)
+		next, rerr := cfg.Panel.ReloadExtension(ctx)
+		if rerr != nil {
+			return nil, fmt.Errorf("%w；重新加载扩展也失败了: %v", err, rerr)
+		}
+		if next != "" {
+			extensionID = next
+		}
+		bs, client, err = d.initAttached(ctx, cfg, cdpURL, extensionID)
 	}
-
-	client, err := sh.Create(ctx, d.createOptions(cfg, bs))
 	if err != nil {
-		return nil, fmt.Errorf("stagehand: 初始化失败: %w", err)
+		return nil, fmt.Errorf("%w%s", err, describeTargets(ctx, cdpURL))
 	}
 	bc, err := bs.Context()
 	if err != nil {
@@ -216,6 +223,78 @@ func (d *Driver) createOptions(cfg browser.LaunchConfig, bs *sh.Browser) sh.Crea
 	return opts
 }
 
+// attachInitTimeout 限制一次接管的初始化时长。SDK 自己的上限是 60s，和工具超时一样长：
+// 卡住时工具直接超时，看不到原因，扩展还会一直停在「初始化中」。这里留出重试一次的余量。
+const attachInitTimeout = 20 * time.Second
+
+// initAttached 连接壳的 CDP 并在扩展里初始化 Stagehand，整体限时 attachInitTimeout。
+func (d *Driver) initAttached(ctx context.Context, cfg browser.LaunchConfig, cdpURL, extensionID string) (*sh.Browser, *sh.Stagehand, error) {
+	initCtx, cancel := context.WithTimeout(ctx, attachInitTimeout)
+	defer cancel()
+	bs, err := sh.ConnectLocalBrowser(initCtx, sh.LocalBrowserConnectOptions{
+		CDPURL: cdpURL, ExtensionID: extensionID,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("stagehand: 连接桌面壳 CDP 失败（扩展 %s）: %w", extensionID, err)
+	}
+	client, err := sh.Create(initCtx, d.createOptions(cfg, bs))
+	if err != nil {
+		if errors.Is(initCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil, nil, fmt.Errorf("stagehand: 初始化超过 %s 没有完成: %w", attachInitTimeout, errInitTimeout)
+		}
+		return nil, nil, fmt.Errorf("stagehand: 初始化失败: %w", err)
+	}
+	return bs, client, nil
+}
+
+var errInitTimeout = errors.New("init timed out")
+
+// extensionStuck 判断是不是扩展里的单例运行时卡住了（重启扩展能恢复）。
+func extensionStuck(err error) bool {
+	if errors.Is(err, errInitTimeout) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "initialization is already in progress") ||
+		strings.Contains(msg, "instance is already initialized")
+}
+
+// describeTargets 在接管失败时列出壳里的页面目标，方便判断是哪个页面让初始化卡住。
+func describeTargets(ctx context.Context, cdpURL string) string {
+	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cdpURL+"/json/list", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var targets []struct {
+		Type  string `json:"type"`
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&targets) != nil || len(targets) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(targets))
+	for _, t := range targets {
+		parts = append(parts, fmt.Sprintf("%s %q %s", t.Type, truncate(t.Title, 40), truncate(t.URL, 80)))
+	}
+	return "（壳里的目标：" + strings.Join(parts, "；") + "）"
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
 type runtime struct {
 	client          *sh.Stagehand
 	browser         *sh.Browser
@@ -232,6 +311,8 @@ type runtime struct {
 	mu          sync.Mutex
 	activeID    string
 	targetToTab map[string]string
+	// owners 是最近一次从壳同步到的标签归属（targetId → 会话 / label）。
+	owners map[string]tabOwner
 	// pinnedTabs 是本运行时通过 pin 接口保护过的 Dock 标签；
 	// 运行时关闭时只释放自己 pin 的，避免误伤别的会话。
 	pinnedTabs map[string]bool
@@ -367,6 +448,46 @@ func (r *runtime) pinTab(ctx context.Context, tabID string, pinned bool) {
 	r.mu.Unlock()
 }
 
+type tabOwner struct{ session, label string }
+
+var _ browser.TabOwners = (*runtime)(nil)
+
+// PageOwner 实现 browser.TabOwners：只在 Dock 模式下有记录。
+func (r *runtime) PageOwner(pageID string) (string, string, bool) {
+	if !r.attach {
+		return "", "", false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	o, ok := r.owners[pageID]
+	return o.session, o.label, ok
+}
+
+// SetPageOwner 实现 browser.TabOwners：把归属写进壳，壳负责落盘。
+func (r *runtime) SetPageOwner(ctx context.Context, pageID, session, label string) error {
+	if !r.attach || r.panel == nil {
+		return nil
+	}
+	tabID := r.tabFor(pageID)
+	if tabID == "" {
+		return fmt.Errorf("stagehand: 页面 %s 不是 Dock 标签", pageID)
+	}
+	if err := r.panel.SetOwner(ctx, tabID, session, label); err != nil {
+		return wrapErr(err)
+	}
+	r.mu.Lock()
+	if r.owners == nil {
+		r.owners = make(map[string]tabOwner)
+	}
+	if session == "" {
+		delete(r.owners, pageID)
+	} else {
+		r.owners[pageID] = tabOwner{session: session, label: label}
+	}
+	r.mu.Unlock()
+	return nil
+}
+
 func (r *runtime) tabFor(targetID string) string {
 	r.mu.Lock()
 	tabID := r.targetToTab[targetID]
@@ -414,13 +535,18 @@ func (r *runtime) Pages(ctx context.Context) ([]browser.Page, error) {
 			return nil, wrapErr(err)
 		}
 		allowed := make(map[string]string, len(tabs))
+		owners := make(map[string]tabOwner, len(tabs))
 		for _, tab := range tabs {
 			if tab.TargetID != "" {
 				allowed[tab.TargetID] = tab.ID
+				if tab.Owner != "" {
+					owners[tab.TargetID] = tabOwner{session: tab.Owner, label: tab.Label}
+				}
 			}
 		}
 		r.mu.Lock()
 		r.targetToTab = allowed
+		r.owners = owners
 		r.mu.Unlock()
 
 		out := make([]browser.Page, 0, len(pages))
@@ -590,9 +716,24 @@ func (p *page) Title(ctx context.Context) (string, error) {
 }
 
 func (p *page) Goto(ctx context.Context, url string) error {
+	if p.rt != nil && p.rt.attach && p.rt.panel != nil {
+		// Dock 里的标签是壳的 WebContentsView：SDK 的 Page.Goto 在上面会卡在
+		// waitForMainLoadState 直到超时（页面其实能打开）。导航交给壳，
+		// 它直接 loadURL 并等加载结束；找不到对应标签再退回 SDK。
+		if tabID := p.rt.tabFor(p.p.PageID()); tabID != "" {
+			if err := p.rt.panel.Navigate(ctx, tabID, url); err != nil {
+				return wrapErr(err)
+			}
+			return p.checkErrorPage(ctx, url)
+		}
+	}
 	if _, err := p.p.Goto(ctx, url, nil); err != nil {
 		return wrapErr(err)
 	}
+	return p.checkErrorPage(ctx, url)
+}
+
+func (p *page) checkErrorPage(ctx context.Context, url string) error {
 	// 域名策略拦截、DNS 失败、拒绝连接时，Chrome 会停在 chrome-error:// 错误页，
 	// 而 Goto 本身不报错。补一次检查，避免把错误页当成正常页面继续点击/抽取。
 	if u, err := p.p.URL(ctx); err == nil && strings.HasPrefix(strings.ToLower(u), "chrome-error://") {

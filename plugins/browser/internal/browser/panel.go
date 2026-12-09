@@ -40,6 +40,9 @@ type PanelTab struct {
 	TargetID string `json:"targetId"`
 	Loading  bool   `json:"loading"`
 	Error    string `json:"error"`
+	// Owner / Label 是自动化记在壳里的归属（会话 + 标签名），跨插件 / 应用重启保留。
+	Owner string `json:"owner"`
+	Label string `json:"label"`
 }
 
 // PanelInfo 是壳暴露的 Dock 状态。
@@ -131,6 +134,29 @@ func (h *PanelHost) PinTab(ctx context.Context, id string, pinned bool) error {
 		return nil
 	}
 	return h.post(ctx, "/dock/tabs/pin", map[string]any{"id": id, "pinned": pinned}, nil)
+}
+
+// ReloadExtension 让壳卸载再装回 Stagehand 扩展（重启它的 service worker），返回新的扩展 ID。
+// 扩展里的 Stagehand 运行时是单例，初始化卡住或上一个插件进程没正常关闭时只能这样恢复。
+func (h *PanelHost) ReloadExtension(ctx context.Context) (string, error) {
+	if h == nil {
+		return "", errPanelUnavailable
+	}
+	var out struct {
+		ExtensionID string `json:"extensionId"`
+	}
+	if err := h.post(ctx, "/dock/extension/reload", map[string]any{}, &out); err != nil {
+		return "", err
+	}
+	return out.ExtensionID, nil
+}
+
+// SetOwner 把标签归属记到壳里；owner 为空表示释放。旧壳没有这个接口时返回错误，调用方忽略即可。
+func (h *PanelHost) SetOwner(ctx context.Context, id, owner, label string) error {
+	if h == nil || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	return h.post(ctx, "/dock/tabs/owner", map[string]any{"id": id, "owner": owner, "label": label}, nil)
 }
 
 func (h *PanelHost) Navigate(ctx context.Context, id, url string) error {

@@ -445,7 +445,14 @@ func (m *Manager) acquireRuntime(ctx context.Context, scope agent.RequestScope, 
 			if id == "" {
 				continue
 			}
-			ur.pages[id] = &pageState{page: p, slot: slot}
+			ps := &pageState{page: p, slot: slot}
+			// 接管 Dock 时，宿主记着的归属优先：重启前属于哪个会话，现在还属于它。
+			if owners, ok := rt.(TabOwners); ok {
+				if owner, label, ok := owners.PageOwner(id); ok {
+					ps.sessionID, ps.label = owner, label
+				}
+			}
+			ur.pages[id] = ps
 			ur.order = append(ur.order, id)
 		}
 	}
@@ -457,8 +464,12 @@ func (m *Manager) acquireRuntime(ctx context.Context, scope agent.RequestScope, 
 	if _, ok := ur.pages[activeID]; !ok && len(ur.order) > 0 {
 		activeID = ur.order[0]
 	}
-	if ps, ok := ur.pages[activeID]; ok {
-		ps.sessionID = session
+	// 已经归别的会话的标签不认领（Dock 的当前标签可能是另一个会话的）。
+	if ps, ok := ur.pages[activeID]; ok && (ps.sessionID == "" || ps.sessionID == session) {
+		if ps.sessionID == "" {
+			ps.sessionID = session
+			m.recordOwner(ur, activeID, session, ps.label)
+		}
 		ur.active[session] = activeID
 	}
 
@@ -555,7 +566,14 @@ func (m *Manager) syncPages(ctx context.Context, ur *userRuntime) error {
 			// 这里替换会与正在执行的页面操作产生数据竞争。
 			continue
 		}
-		ur.pages[id] = &pageState{page: p, slot: ur.slot}
+		ps := &pageState{page: p, slot: ur.slot}
+		// 宿主（Dock）记着归属时按它恢复：插件 / 应用重启后，会话仍然认得自己的标签。
+		if owners, ok := ur.rt.(TabOwners); ok {
+			if session, label, ok := owners.PageOwner(id); ok {
+				ps.sessionID, ps.label = session, label
+			}
+		}
+		ur.pages[id] = ps
 		ur.order = append(ur.order, id)
 	}
 	for id, ps := range ur.pages {
@@ -577,8 +595,25 @@ func (m *Manager) resolvePage(ur *userRuntime, ref, session string) *pageState {
 	ps := m.findVisible(ur, ref, session)
 	if ps != nil && ps.sessionID == "" {
 		ps.sessionID = session
+		m.recordOwner(ur, ps.page.ID(), session, ps.label)
 	}
 	return ps
+}
+
+// recordOwner 把标签归属写到宿主（只有 Dock 模式支持）。异步执行：调用方可能持有 m.mu，
+// 写失败（旧壳没有接口、标签刚被关）只影响重启后的恢复，不影响这次工具调用。
+func (m *Manager) recordOwner(ur *userRuntime, pageID, session, label string) {
+	owners, ok := ur.rt.(TabOwners)
+	if !ok || pageID == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := owners.SetPageOwner(ctx, pageID, session, label); err != nil {
+			m.logger.Debug("browser: 记录标签归属失败", "page", pageID, "session", session, "err", err)
+		}
+	}()
 }
 
 func (m *Manager) findVisible(ur *userRuntime, ref, session string) *pageState {
@@ -650,7 +685,18 @@ func (m *Manager) lockPage(ur *userRuntime, ps *pageState, session string) (*Pag
 // findPage 在工作区的所有槽位里按 page_id / label 找本会话可见的页面，并顺带探活。
 func (m *Manager) findPage(ctx context.Context, scope agent.RequestScope, ref string) (*userRuntime, *pageState, error) {
 	session := sessionKey(scope)
-	for _, ur := range m.sessionRuntimes(scope) {
+	urs := m.sessionRuntimes(scope)
+	if len(urs) == 0 {
+		// 插件刚重启 / 运行时被回收：标签可能还在宿主（Dock）里，先接管槽位 1 再按 page_id 找，
+		// 否则模型拿着上一轮的 page_id 只会得到 not found，被迫新开标签。和 List 的做法一致。
+		ur, err := m.runtimeWithPages(ctx, scope, 1)
+		if err != nil {
+			return nil, nil, err
+		}
+		m.release(ur)
+		urs = m.sessionRuntimes(scope)
+	}
+	for _, ur := range urs {
 		if err := m.syncPages(ctx, ur); err != nil {
 			if errors.Is(err, ErrRuntimeGone) {
 				m.dropRuntime(ur)
@@ -750,6 +796,7 @@ func (m *Manager) NewPageIn(ctx context.Context, scope agent.RequestScope, rawUR
 	ur.order = append(ur.order, pg.ID())
 	ur.active[session] = pg.ID()
 	m.sessionSlots[session] = slot
+	m.recordOwner(ur, pg.ID(), session, label)
 	m.mu.Unlock()
 
 	ps.mu.Lock()
@@ -988,6 +1035,11 @@ func (m *Manager) reapIdle() {
 			var due []*userRuntime
 			m.mu.Lock()
 			for key, ur := range m.runtimes {
+				// Dock 运行时只是一条 CDP 连接，不占浏览器进程；回收它只会让会话丢掉标签归属，
+				// 下次调用又新开标签。长时间操作 / 隔一会儿再继续都要能接着用，所以不回收。
+				if ur.attach {
+					continue
+				}
 				if ur.inflight == 0 && ur.lastUsed.Before(cutoff) {
 					delete(m.runtimes, key)
 					due = append(due, ur)
