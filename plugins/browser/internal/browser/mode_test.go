@@ -28,9 +28,7 @@ func TestConfigAttachDefaults(t *testing.T) {
 	if cfg.AttachMode() != "auto" {
 		t.Fatalf("default mode = %q", cfg.Mode)
 	}
-	if cfg.Electron.Partition != "persist:goagent-browser" {
-		t.Fatalf("default partition = %q", cfg.Electron.Partition)
-	}
+	// 壳的地址、token、分区、扩展 ID 都不再是插件的配置:壳由宿主直接对接。
 	if cfg.CloseTabsOnSessionEndEnabled() {
 		t.Fatal("closeTabsOnSessionEnd should default to false")
 	}

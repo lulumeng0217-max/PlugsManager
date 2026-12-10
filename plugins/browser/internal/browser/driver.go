@@ -29,10 +29,8 @@ type Driver interface {
 type LaunchConfig struct {
 	// Mode 是 auto / local / electron；空等价 auto。
 	Mode string
-	// Panel 是桌面壳右侧 Dock 的控制客户端；nil 表示没有壳环境。
-	Panel *PanelHost
-	// ElectronExtensionID 覆盖壳返回的扩展 ID（一般留空，由壳给）。
-	ElectronExtensionID string
+	// Host 是宿主的浏览器能力（桌面壳 Dock）；nil 表示没有壳（CLI 单跑）。
+	Host Host
 
 	ExecutablePath      string
 	Headless            bool

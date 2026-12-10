@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -51,6 +53,91 @@ func extensionVersionFromArchive(archive []byte) (string, error) {
 		return strings.TrimSpace(manifest.Version), nil
 	}
 	return "", errors.New("扩展压缩包里没有 manifest.json")
+}
+
+// extractExtensionArchive 把 SDK 内嵌的扩展 zip 解到 dst，返回真正含 manifest.json 的目录
+// （压缩包一般就是根目录；万一有单一包裹目录，返回那一层）。
+func extractExtensionArchive(dst string) (string, error) {
+	return extractArchiveTo(sh.ExtensionArchive(), dst)
+}
+
+// extractArchiveTo 是 extractExtensionArchive 的纯函数版本，方便用假压缩包测。
+// 解的是不可信内容（虽然来自自家 SDK），所以路径按 exporter 的规矩做一次越界检查。
+func extractArchiveTo(archive []byte, dst string) (string, error) {
+	if len(archive) == 0 {
+		return "", errors.New("SDK 没有内嵌 Stagehand 扩展")
+	}
+	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		return "", fmt.Errorf("读扩展压缩包: %w", err)
+	}
+	root, err := filepath.Abs(dst)
+	if err != nil {
+		return "", fmt.Errorf("解析扩展目标目录: %w", err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", fmt.Errorf("建扩展目录 %s: %w", root, err)
+	}
+	for _, file := range reader.File {
+		name := filepath.Clean(file.Name)
+		if name == "." || strings.HasPrefix(name, "..") || filepath.IsAbs(name) {
+			return "", fmt.Errorf("扩展压缩包里有非法路径: %q", file.Name)
+		}
+		dest := filepath.Join(root, name)
+		if !strings.HasPrefix(dest, root+string(os.PathSeparator)) && dest != root {
+			return "", fmt.Errorf("扩展压缩包越界路径: %q", file.Name)
+		}
+		if file.FileInfo().IsDir() {
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return "", fmt.Errorf("建目录 %s: %w", dest, err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return "", fmt.Errorf("建目录 %s: %w", filepath.Dir(dest), err)
+		}
+		rc, err := file.Open()
+		if err != nil {
+			return "", fmt.Errorf("读 %s: %w", file.Name, err)
+		}
+		err = writeExtractedFile(dest, rc)
+		_ = rc.Close()
+		if err != nil {
+			return "", err
+		}
+	}
+	if fileExists(filepath.Join(root, "manifest.json")) {
+		return root, nil
+	}
+	entries, err := os.ReadDir(root)
+	if err == nil && len(entries) == 1 && entries[0].IsDir() {
+		sub := filepath.Join(root, entries[0].Name())
+		if fileExists(filepath.Join(sub, "manifest.json")) {
+			return sub, nil
+		}
+	}
+	return "", errors.New("扩展压缩包里没有 manifest.json")
+}
+
+func writeExtractedFile(dest string, src io.Reader) error {
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("写 %s: %w", dest, err)
+	}
+	_, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return fmt.Errorf("写 %s: %w", dest, copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("写 %s: %w", dest, closeErr)
+	}
+	return nil
+}
+
+func fileExists(file string) bool {
+	info, err := os.Stat(file)
+	return err == nil && !info.IsDir()
 }
 
 // extensionMismatch 返回版本不一致的说明；任一侧未知（旧壳不上报）或一致时返回空串。

@@ -1,5 +1,9 @@
 // plugin-browser 是 browser 的进程外插件:agent/browser(Stagehand + Chrome)运行在独立进程里,
-// 浏览器崩溃或卡死不会拖垮宿主。本目录就是这个插件的全部代码,宿主侧没有为它写任何代码。
+// 浏览器崩溃或卡死不会拖垮宿主。
+//
+// 它自己不碰 Electron:桌面壳的标签、扩展、CDP 端口由宿主通过 browser 服务提供
+// (见 internal/browser/host.go)。没有这个服务(CLI 单跑)时回退独立 Chrome,
+// 所以同一个插件既能接桌面 Dock,也能脱离应用运行 flow。
 //
 // 构建:
 //
@@ -13,7 +17,7 @@
 //	  "transport": "stdio-jsonrpc",
 //	  "exec": { "command": ["bin/plugin-browser.exe"] },
 //	  "inject": ["tools", "llm"],
-//	  "injectOptional": ["fsscope", "prompt", "subagents"],
+//	  "injectOptional": ["browser", "fsscope", "prompt", "subagents"],
 //	  "config": { "configFile": "plugins/browser/browser.example.json" }
 //	}
 //

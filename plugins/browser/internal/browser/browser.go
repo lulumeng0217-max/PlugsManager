@@ -136,15 +136,10 @@ type LLMConfig struct {
 }
 
 // ElectronConfig 是 attach 模式（桌面壳右侧 Dock）的配置。
+//
+// 这里不再有地址与 token：壳由宿主直接对接，插件拿不到、也不需要。剩下的是
+// 跟这个插件自己的行为有关的开关。
 type ElectronConfig struct {
-	// ControlURL / Token 覆盖 GOAGENT_SHELL_CONTROL / GOAGENT_SHELL_TOKEN。
-	// 一般不用填：桌面壳拉起 Go 后端时会注入这两个环境变量，插件进程继承。
-	ControlURL string `json:"controlUrl"`
-	Token      string `json:"token"`
-	// Partition 只是文档/诊断用，标签由壳创建，插件不直接碰分区。
-	Partition string `json:"partition"`
-	// ExtensionID 覆盖壳返回的 Stagehand 扩展 ID。
-	ExtensionID string `json:"extensionId"`
 	// CloseTabsOnSessionEnd 控制 browser_close / 会话结束时是否连 Dock 标签一起关。
 	// 默认 false：标签留着给人看，登录态也保留；下次 attach 会重新看到它们。
 	CloseTabsOnSessionEnd *bool `json:"closeTabsOnSessionEnd"`
@@ -267,9 +262,6 @@ func (c Config) withDefaults() Config {
 	if strings.TrimSpace(c.Mode) == "" {
 		c.Mode = "auto"
 	}
-	if strings.TrimSpace(c.Electron.Partition) == "" {
-		c.Electron.Partition = "persist:goagent-browser"
-	}
 	if c.Electron.CloseTabsOnSessionEnd == nil {
 		disabled := false
 		c.Electron.CloseTabsOnSessionEnd = &disabled
@@ -364,6 +356,8 @@ type Deps struct {
 	Driver   Driver
 	Generate GenerateFunc
 	Logger   *slog.Logger
+	// Host 是宿主的浏览器能力（桌面壳 Dock）；nil 表示没有壳，只能独立 Chrome。
+	Host Host
 	// Clock 只用于测试空闲回收；nil 表示 time.Now。
 	Clock func() time.Time
 }

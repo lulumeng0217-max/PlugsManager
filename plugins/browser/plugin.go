@@ -111,10 +111,23 @@ func (p *plugin) setup(ctx context.Context, h *sdk.Handshake) ([]sdk.Tool, error
 		return nil, err
 	}
 
+	// 桌面壳能力由宿主注入:插件不读 shell 地址/token,也不自己装扩展。
+	// 没有 browser 服务 = 没有壳(CLI 单跑),auto 回退独立 Chrome;electron 模式直接报错。
+	var hostSvc browser.Host
+	switch {
+	case h.HasService("browser"):
+		hostSvc = sdkHost{h: h.Host}
+	case cfg.AttachMode() == "electron":
+		return nil, errors.New("browser: mode=electron 需要宿主提供 browser 服务（要在桌面壳里运行）")
+	default:
+		p.log().Info("宿主没有 browser 服务，浏览器只能作为独立 Chrome 运行（mode=auto 回退）")
+	}
+
 	mgr, err := browser.New(cfg, browser.Deps{
 		Driver:   p.opts.NewDriver(),
 		Generate: generate,
 		Logger:   p.log(),
+		Host:     hostSvc,
 	})
 	if err != nil {
 		return nil, err

@@ -52,8 +52,8 @@ type Manager struct {
 	// actCache 是 browser_act 自然语言动作的本地缓存；nil 表示关闭。
 	// 和 flow lock 分开：flow 按 step id，act 按 instruction + 页面。
 	actCache *actCache
-	// panel 是桌面壳 Dock 的控制客户端；nil 表示没有壳环境。
-	panel *PanelHost
+	// host 是宿主的浏览器能力（桌面壳 Dock）；nil 表示没有壳，走独立 Chrome。
+	host Host
 
 	launchMu sync.Mutex
 	mu       sync.Mutex
@@ -175,22 +175,8 @@ func New(cfg Config, deps Deps) (*Manager, error) {
 	if deps.Clock != nil {
 		m.now = deps.Clock
 	}
-	if cfg.AttachMode() != "local" {
-		panel := NewPanelHostFromEnv()
-		if panel == nil && cfg.Electron.ControlURL != "" && cfg.Electron.Token != "" {
-			panel = &PanelHost{BaseURL: strings.TrimRight(cfg.Electron.ControlURL, "/"), Token: cfg.Electron.Token}
-		}
-		if panel != nil {
-			if cfg.Electron.ControlURL != "" {
-				panel.BaseURL = strings.TrimRight(cfg.Electron.ControlURL, "/")
-			}
-			if cfg.Electron.Token != "" {
-				panel.Token = cfg.Electron.Token
-			}
-			m.panel = panel
-		} else if cfg.AttachMode() == "electron" {
-			logger.Warn("browser: mode=electron 但没有壳环境，所有浏览器调用都会失败（可用 mode=local 或 auto 回退）")
-		}
+	if cfg.AttachMode() == "electron" && deps.Host == nil {
+		logger.Warn("browser: mode=electron 但宿主没有提供浏览器能力，所有调用都会失败（可用 mode=local 或 auto 回退）")
 	}
 	if cfg.ActCacheEnabled() {
 		dir := strings.TrimSpace(cfg.ActCacheDir)
@@ -273,9 +259,8 @@ func (m *Manager) launchConfig(scope agent.RequestScope, slot int, gate *modelGa
 		m.logger.Warn("创建浏览器 profile 目录失败", "slot", slot, "dir", profileDir, "err", err)
 	}
 	return LaunchConfig{
-		Mode:                m.cfg.AttachMode(),
-		Panel:               m.panel,
-		ElectronExtensionID: m.cfg.Electron.ExtensionID,
+		Mode: m.cfg.AttachMode(),
+		Host: m.deps.Host,
 
 		ExecutablePath:      m.cfg.ExecutablePath,
 		Headless:            m.cfg.Headless,
@@ -362,7 +347,7 @@ func (m *Manager) acquireRuntime(ctx context.Context, scope agent.RequestScope, 
 		return nil, err
 	}
 	// Dock 模式只有一个浏览器（应用窗口右侧那一栏），没有独立 profile / 槽位。
-	if slot > 1 && m.panel != nil && m.cfg.AttachMode() != "local" {
+	if slot > 1 && m.deps.Host != nil && m.cfg.AttachMode() != "local" {
 		return nil, fmt.Errorf("%w: %d（Dock 模式只支持 slot=1）", ErrInvalidSlot, slot)
 	}
 	key := m.runtimeKey(scope, slot)

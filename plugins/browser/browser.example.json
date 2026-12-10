@@ -1,18 +1,13 @@
 {
   "enabled": true,
   // mode: auto / local / electron。
-  //   auto（默认）：桌面应用里优先接管右侧 Dock；没有壳环境（CLI / 单测）回退独立 Chrome；
+  //   auto（默认）：宿主提供 browser 服务（桌面应用）时接管右侧 Dock；没有就回退独立 Chrome；
   //   local：始终启动独立 Chrome；
   //   electron：只接管 Dock，失败直接报错，不静默起第二个浏览器。
   "mode": "auto",
-  // electron: Dock 模式的细节。controlUrl / token 一般不用填——
-  // 桌面壳拉起 Go 后端时会注入 GOAGENT_SHELL_CONTROL / GOAGENT_SHELL_TOKEN，插件进程继承。
+  // electron: Dock 模式里这个插件自己的开关。壳的地址、token、分区、扩展归属
+  // 都由宿主处理：插件不读环境变量，也没有接口可填。
   "electron": {
-    "controlUrl": "",
-    "token": "",
-    "partition": "persist:goagent-browser",
-    // extensionId: 壳没返回时用它兜底；正常留空。
-    "extensionId": "",
     // closeTabsOnSessionEnd: browser_close all / 会话结束时是否连 Dock 标签一起关。
     // 默认 false：标签留着给人看，登录态也保留；下次 attach 会重新看到它们。
     "closeTabsOnSessionEnd": false

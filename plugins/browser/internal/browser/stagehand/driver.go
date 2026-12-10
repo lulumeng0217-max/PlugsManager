@@ -1,4 +1,4 @@
-// Package stagehand 是 browser.Driver 的 Stagehand v4 实现。
+﻿// Package stagehand 是 browser.Driver 的 Stagehand v4 实现。
 //
 // 它是整个仓库唯一 import Stagehand SDK 的地方；Manager、工具和安全策略都只依赖
 // agent/browser 里的窄接口，因此以后换 Browserbase / 别的 CDP 驱动不用动上层。
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -74,17 +75,17 @@ func (d *Driver) Launch(ctx context.Context, cfg browser.LaunchConfig) (browser.
 		mode = "auto"
 	}
 	if mode != "local" {
-		if cfg.Panel == nil {
+		if cfg.Host == nil {
 			if mode == "electron" {
-				return nil, errors.New("stagehand: mode=electron 但没有壳环境（GOAGENT_SHELL_CONTROL / GOAGENT_SHELL_TOKEN 未设置）")
+				return nil, errors.New("stagehand: mode=electron 但宿主没有提供浏览器能力（要在桌面壳里运行，或给插件授予 browser 服务）")
 			}
-		} else if err := cfg.Panel.Available(ctx); err != nil {
+		} else if sess, err := cfg.Host.Session(ctx); err != nil {
 			if mode == "electron" {
-				return nil, fmt.Errorf("stagehand: 连接桌面壳 Dock 失败: %w", err)
+				return nil, fmt.Errorf("stagehand: 接管桌面壳 Dock 失败: %w", err)
 			}
 			d.logger.Warn("桌面壳 Dock 不可用，回退独立 Chrome", "err", err)
 		} else {
-			return d.launchAttached(ctx, cfg)
+			return d.launchAttached(ctx, cfg, sess)
 		}
 	}
 	return d.launchLocal(ctx, cfg)
@@ -143,37 +144,41 @@ func (d *Driver) launchLocal(ctx context.Context, cfg browser.LaunchConfig) (bro
 // launchAttached 接管桌面壳（Electron）里的 Dock 浏览器。
 //
 // 与本地模式的区别都集中在「页面从哪来」：
-//   - 扩展由壳装进 persist:goagent-browser，扩展 ID 也由壳给；
+//   - 扩展归宿主管：壳里没有这个插件的扩展时，把 SDK 内嵌的那份交给宿主装进去
+//     （壳拷进自己的目录、重启还在、插件卸载时按实例 id 收掉），扩展 ID 由宿主给；
 //   - 新标签由壳建 WebContentsView，插件只认领 targetId；
 //   - Close 只断开 SDK 客户端，绝不发 Browser.close（那会退出整个 Electron）。
-func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (browser.Runtime, error) {
-	info, err := cfg.Panel.Info(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("stagehand: 读取 Dock 状态失败: %w", err)
-	}
-	extensionID := strings.TrimSpace(cfg.ElectronExtensionID)
+func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig, sess browser.HostSession) (browser.Runtime, error) {
+	extensionID := strings.TrimSpace(sess.ExtensionID)
+	extensionVersion := sess.ExtensionVersion
+	pluginVersion := bundledExtensionVersion()
 	if extensionID == "" {
-		extensionID = strings.TrimSpace(info.ExtensionID)
+		// 宿主自己装、自己记归属；插件只把目录递过去。装完壳有自己的副本，
+		// 源目录当场删掉，插件之后升级/挪动/被删都不影响已装的那份。
+		id, version, err := d.publishBundledExtension(ctx, cfg.Host)
+		if err != nil {
+			return nil, err
+		}
+		extensionID, extensionVersion = id, version
+		d.logger.Info("Stagehand 扩展已装进壳的扩展仓库", "extensionId", id, "version", version)
 	}
-	if extensionID == "" {
-		return nil, errors.New("stagehand: 桌面壳没有加载 Stagehand 扩展")
+	if extensionVersion != "" {
+		if hint := extensionMismatch(extensionVersion, pluginVersion); hint != "" {
+			// 小版本差异协议可能仍兼容，所以只告警，真正失败时再把原因拼进错误。
+			d.logger.Warn("Stagehand 扩展版本不一致", "shell", extensionVersion, "plugin", pluginVersion, "hint", hint)
+		}
 	}
-	if info.CDPPort <= 0 {
-		return nil, errors.New("stagehand: 桌面壳没有开启 CDP 调试端口（SHELL_CDP=0？）")
-	}
-	shellVersion, pluginVersion := info.ExtensionVersion, bundledExtensionVersion()
-	if hint := extensionMismatch(shellVersion, pluginVersion); hint != "" {
-		// 小版本差异协议可能仍兼容，所以只告警，真正失败时再把原因拼进错误。
-		d.logger.Warn("Stagehand 扩展版本不一致", "shell", shellVersion, "plugin", pluginVersion, "hint", hint)
+	if sess.CDPURL == "" {
+		return nil, fmt.Errorf("%w: 宿主没有给出 CDP 端点", browser.ErrRuntimeGone)
 	}
 
-	cdpURL := fmt.Sprintf("http://127.0.0.1:%d", info.CDPPort)
+	cdpURL := sess.CDPURL
 	bs, client, err := d.initAttached(ctx, cfg, cdpURL, extensionID)
 	if err != nil && extensionStuck(err) {
 		// 扩展里的运行时是单例：上一次初始化卡住、或上一个插件进程没关就退出了，
-		// 之后每次都会立刻报错。让壳重启扩展再试一次。
+		// 之后每次都会立刻报错。让宿主重启扩展再试一次（同一个目录，ID 不变）。
 		d.logger.Warn("Stagehand 扩展状态异常，重新加载扩展后重试", "err", err)
-		next, rerr := cfg.Panel.ReloadExtension(ctx)
+		next, rerr := cfg.Host.ReloadExtension(ctx, extensionID)
 		if rerr != nil {
 			return nil, fmt.Errorf("%w；重新加载扩展也失败了: %v", err, rerr)
 		}
@@ -183,7 +188,7 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (
 		bs, client, err = d.initAttached(ctx, cfg, cdpURL, extensionID)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w%s", withExtensionHint(err, shellVersion, pluginVersion), describeTargets(ctx, cdpURL))
+		return nil, fmt.Errorf("%w%s", withExtensionHint(err, extensionVersion, pluginVersion), describeTargets(ctx, cdpURL))
 	}
 	bc, err := bs.Context()
 	if err != nil {
@@ -191,7 +196,7 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (
 		return nil, fmt.Errorf("stagehand: 取浏览器上下文失败: %w", err)
 	}
 
-	d.logger.Info("已接管桌面壳 Dock 浏览器", "extensionId", extensionID, "extensionVersion", shellVersion, "cdpPort", info.CDPPort)
+	d.logger.Info("已接管桌面壳 Dock 浏览器", "extensionId", extensionID, "extensionVersion", extensionVersion, "cdp", cdpURL)
 	return &runtime{
 		client:          client,
 		browser:         bs,
@@ -201,7 +206,7 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig) (
 		maxExtractChars: cfg.MaxExtractChars,
 		includeIframes:  cfg.IncludeIframes,
 		attach:          true,
-		panel:           cfg.Panel,
+		host:            cfg.Host,
 		targetToTab:     make(map[string]string),
 		pinnedTabs:      make(map[string]bool),
 	}, nil
@@ -226,6 +231,30 @@ func (d *Driver) createOptions(cfg browser.LaunchConfig, bs *sh.Browser) sh.Crea
 		opts.DOMSettleTimeoutMs = &ms
 	}
 	return opts
+}
+
+// publishBundledExtension 把 SDK 内嵌的扩展解到临时目录，交给宿主装进壳的扩展仓库。
+//
+// 临时目录不承担持久化：壳会拷进它自己的 `<userData>/extensions/`，装完就能删。
+// 这样插件升级、被移走、甚至删掉源码目录，都不影响已经装好的那份。
+func (d *Driver) publishBundledExtension(ctx context.Context, host browser.Host) (string, string, error) {
+	if host == nil {
+		return "", "", errors.New("stagehand: 宿主没有提供浏览器能力，装不了扩展")
+	}
+	dir, err := os.MkdirTemp("", "goagent-stagehand-ext-")
+	if err != nil {
+		return "", "", fmt.Errorf("stagehand: 建扩展临时目录失败: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	extDir, err := extractExtensionArchive(dir)
+	if err != nil {
+		return "", "", err
+	}
+	id, version, err := host.PublishExtension(ctx, extDir)
+	if err != nil {
+		return "", "", fmt.Errorf("stagehand: 把扩展装进壳失败: %w", err)
+	}
+	return id, version, nil
 }
 
 // attachInitTimeout 限制一次接管的初始化时长。SDK 自己的上限是 60s，和工具超时一样长：
@@ -311,7 +340,7 @@ type runtime struct {
 
 	// attach 表示接管的是桌面壳 Dock；页面来自壳，Close 不能关浏览器。
 	attach bool
-	panel  *browser.PanelHost
+	host   browser.Host
 
 	mu          sync.Mutex
 	activeID    string
@@ -364,7 +393,7 @@ func (r *runtime) newAttachedPage(ctx context.Context, rawURL string) (browser.P
 	if url == "" {
 		url = "about:blank"
 	}
-	tab, err := r.panel.OpenTab(ctx, url)
+	tab, err := r.host.OpenTab(ctx, url, "", "")
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -435,10 +464,10 @@ func (r *runtime) setActive(targetID string) {
 // pinTab 给 Dock 标签打 / 撤「自动化在用」标记。失败不影响主流程：
 // 旧壳没有这个接口时，LRU 只会更保守地不动刚用过的标签。
 func (r *runtime) pinTab(ctx context.Context, tabID string, pinned bool) {
-	if !r.attach || r.panel == nil || tabID == "" {
+	if !r.attach || r.host == nil || tabID == "" {
 		return
 	}
-	if err := r.panel.PinTab(context.WithoutCancel(ctx), tabID, pinned); err != nil {
+	if err := r.host.PinTab(context.WithoutCancel(ctx), tabID, pinned); err != nil {
 		return
 	}
 	r.mu.Lock()
@@ -470,14 +499,14 @@ func (r *runtime) PageOwner(pageID string) (string, string, bool) {
 
 // SetPageOwner 实现 browser.TabOwners：把归属写进壳，壳负责落盘。
 func (r *runtime) SetPageOwner(ctx context.Context, pageID, session, label string) error {
-	if !r.attach || r.panel == nil {
+	if !r.attach || r.host == nil {
 		return nil
 	}
 	tabID := r.tabFor(pageID)
 	if tabID == "" {
 		return fmt.Errorf("stagehand: 页面 %s 不是 Dock 标签", pageID)
 	}
-	if err := r.panel.SetOwner(ctx, tabID, session, label); err != nil {
+	if err := r.host.LabelTab(ctx, tabID, session, label); err != nil {
 		return wrapErr(err)
 	}
 	r.mu.Lock()
@@ -500,10 +529,10 @@ func (r *runtime) tabFor(targetID string) string {
 	if tabID != "" {
 		return tabID
 	}
-	if r.panel == nil {
+	if r.host == nil {
 		return ""
 	}
-	tabs, err := r.panel.Tabs(context.Background())
+	tabs, err := r.host.Tabs(context.Background())
 	if err != nil {
 		return ""
 	}
@@ -535,7 +564,7 @@ func (r *runtime) Pages(ctx context.Context) ([]browser.Page, error) {
 	if r.attach {
 		// 只把 Dock 里的网页标签交给 Manager。Electron 的聊天 UI、顶栏、
 		// 扩展 offscreen 页也在 target 列表里，不挡掉的话模型会去点应用自己。
-		tabs, err := r.panel.Tabs(ctx)
+		tabs, err := r.host.Tabs(ctx)
 		if err != nil {
 			return nil, wrapErr(err)
 		}
@@ -609,7 +638,7 @@ func (r *runtime) SetActivePage(ctx context.Context, p browser.Page) error {
 	if r.attach {
 		r.setActive(sp.p.PageID())
 		if tabID := r.tabFor(sp.p.PageID()); tabID != "" {
-			return wrapErr(r.panel.ActivateTab(ctx, tabID))
+			return wrapErr(r.host.ActivateTab(ctx, tabID))
 		}
 		return nil
 	}
@@ -721,12 +750,12 @@ func (p *page) Title(ctx context.Context) (string, error) {
 }
 
 func (p *page) Goto(ctx context.Context, url string) error {
-	if p.rt != nil && p.rt.attach && p.rt.panel != nil {
+	if p.rt != nil && p.rt.attach && p.rt.host != nil {
 		// Dock 里的标签是壳的 WebContentsView：SDK 的 Page.Goto 在上面会卡在
 		// waitForMainLoadState 直到超时（页面其实能打开）。导航交给壳，
 		// 它直接 loadURL 并等加载结束；找不到对应标签再退回 SDK。
 		if tabID := p.rt.tabFor(p.p.PageID()); tabID != "" {
-			if err := p.rt.panel.Navigate(ctx, tabID, url); err != nil {
+			if err := p.rt.host.Navigate(ctx, tabID, url); err != nil {
 				return wrapErr(err)
 			}
 			return p.checkErrorPage(ctx, url)
@@ -1514,14 +1543,14 @@ func (p *page) Screenshot(ctx context.Context, fullPage bool) ([]byte, error) {
 
 // ensureTabActive 在 attach 模式下把页面所在的 Dock 标签切到前台。
 func (p *page) ensureTabActive(ctx context.Context) error {
-	if p.rt == nil || !p.rt.attach || p.rt.panel == nil {
+	if p.rt == nil || !p.rt.attach || p.rt.host == nil {
 		return nil
 	}
 	tabID := p.rt.tabFor(p.p.PageID())
 	if tabID == "" {
 		return nil
 	}
-	return wrapErr(p.rt.panel.ActivateTab(ctx, tabID))
+	return wrapErr(p.rt.host.ActivateTab(ctx, tabID))
 }
 
 // PDF 走 Chrome 打印管线导出当前文档；比整页长截图更适合做交付物。
@@ -1695,7 +1724,7 @@ func (p *page) Close(ctx context.Context) error {
 			// 标签已经被用户关掉（或壳重启过），没有可关的东西。
 			return nil
 		}
-		return wrapErr(p.rt.panel.CloseTab(ctx, tabID))
+		return wrapErr(p.rt.host.CloseTab(ctx, tabID))
 	}
 	return wrapErr(p.p.Close(ctx))
 }
