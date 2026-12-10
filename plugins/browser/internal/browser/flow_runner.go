@@ -28,6 +28,10 @@ type FlowResult struct {
 	FailedStep string                     `json:"failedStep,omitempty"`
 	Error      string                     `json:"error,omitempty"`
 	Tokens     int                        `json:"tokens"`
+	// Yielded 表示流程在 YieldedBefore 这一步之前因为新指令（steer）提前收尾：
+	// 之前的步骤已经执行（副作用已发生），之后的步骤没有执行。不算失败。
+	Yielded       bool   `json:"yielded,omitempty"`
+	YieldedBefore string `json:"yieldedBefore,omitempty"`
 	// Checkpoint 是最近一次成功的 checkpoint 步骤下标，崩溃恢复从这里重跑。
 	Checkpoint int `json:"-"`
 	// Screenshots 是失败时抓的图，由工具层转成附件。
@@ -50,6 +54,9 @@ type FlowRunOptions struct {
 	CheckURL func(string) error
 	// ResolveFiles 校验 upload 步骤的本地路径（工具层传工作区限制）；nil 表示不校验。
 	ResolveFiles func([]string) ([]string, error)
+	// SteerPending 是宿主的协作检查点（C2）：每个顶层步骤开始前询问一次，返回 true 时
+	// 流程在这一步之前收尾（结果标 Yielded），让 Agent 带着新指令重新决定。nil 表示不检查。
+	SteerPending func(context.Context) bool
 }
 
 type flowRun struct {
@@ -79,6 +86,8 @@ func RunFlow(ctx context.Context, page Page, f *Flow, startIndex int, res *FlowR
 	// 续跑/重试时清掉上一次的失败标记；Steps 与 Tokens 保留。
 	res.FailedStep = ""
 	res.Error = ""
+	res.Yielded = false
+	res.YieldedBefore = ""
 	res.Cause = nil
 	vars := make(map[string]string, len(f.Vars)+len(opts.Vars)+1)
 	for k, v := range f.Vars {
@@ -127,6 +136,12 @@ func RunFlow(ctx context.Context, page Page, f *Flow, startIndex int, res *FlowR
 	ok := true
 	for i := startIndex; i < len(f.Steps); i++ {
 		st := f.Steps[i]
+		if opts.SteerPending != nil && opts.SteerPending(ctx) {
+			res.OK = false
+			res.Yielded = true
+			res.YieldedBefore = st.ID
+			return res
+		}
 		started := time.Now()
 		err := r.execStep(ctx, st, vars)
 		sr := FlowStepResult{ID: st.ID, OK: err == nil, MS: time.Since(started).Milliseconds()}

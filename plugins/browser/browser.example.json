@@ -8,7 +8,7 @@
   // electron: Dock 模式里这个插件自己的开关。壳的地址、token、分区、扩展归属
   // 都由宿主处理：插件不读环境变量，也没有接口可填。
   "electron": {
-    // closeTabsOnSessionEnd: browser_close all / 会话结束时是否连 Dock 标签一起关。
+    // closeTabsOnSessionEnd: dock_close / browser_close all / 会话结束时是否连 Dock 标签一起关。
     // 默认 false：标签留着给人看，登录态也保留；下次 attach 会重新看到它们。
     "closeTabsOnSessionEnd": false
   },

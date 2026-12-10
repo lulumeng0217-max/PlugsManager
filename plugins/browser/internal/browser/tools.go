@@ -16,9 +16,14 @@ func (m *Manager) Register(registry *agent.Registry) error {
 	if registry == nil {
 		return errors.New("browser: nil registry")
 	}
-	tools := []agent.Tool{
-		NewTabsTool(m),
-		NewOpenTool(m),
+	tools := []agent.Tool{}
+	// 开页面 / 列标签 / 关标签只在没有 Dock 的独立 Chrome 模式下由插件提供。
+	// 有 Dock 时这些是宿主内置工具(dock_open / dock_tabs / dock_navigate / dock_close),
+	// 插件只做页面自动化,不再重复提供一套。
+	if !m.UsesDock() {
+		tools = append(tools, NewTabsTool(m), NewOpenTool(m), NewCloseTool(m))
+	}
+	tools = append(tools,
 		NewActTool(m),
 		NewObserveTool(m),
 		NewExtractTool(m),
@@ -26,11 +31,10 @@ func (m *Manager) Register(registry *agent.Registry) error {
 		NewWaitTool(m),
 		NewUploadTool(m),
 		NewViewportTool(m),
-		NewCloseTool(m),
 		NewFlowTool(m),
 		NewFlowBatchTool(m),
 		NewFlowRecordTool(m),
-	}
+	)
 	for _, t := range tools {
 		if err := registry.Add(t); err != nil {
 			return err
@@ -51,7 +55,7 @@ func toolError(op string, err error) (agent.ToolResult, error) {
 	case errors.Is(err, ErrURLBlocked):
 		return agent.FailCode(agent.CodeDenied, msg), nil
 	case errors.Is(err, ErrPageNotFound), errors.Is(err, ErrPageClosed):
-		return agent.FailCode(agent.CodeNotFound, msg), nil
+		return agent.FailCode(agent.CodeNotFound, msg+"(没有这个页面:先打开一个页面,再把它的 page_id 传进来)"), nil
 	case errors.Is(err, ErrInvalidSlot), errors.Is(err, ErrTooManyBrowsers), errors.Is(err, ErrTooManyPages):
 		return agent.FailCode(agent.CodeInvalidArgs, msg), nil
 	case errors.Is(err, ErrRuntimeGone):

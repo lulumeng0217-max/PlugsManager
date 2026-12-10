@@ -300,23 +300,29 @@ func BuildFlowFromMessages(msgs []agent.Message, name string, slot int) FlowReco
 		}
 		args := parseToolArgs(m.Arguments)
 		switch m.ToolName {
-		case "browser_open":
+		case "browser_open", "dock_open", "dock_navigate":
+			// dock_* 是宿主内置的 Dock 工具:dock_open / dock_navigate(url) 等价于 goto,
+			// dock_navigate(action=back|forward|reload) 等价于历史导航。
 			if failed[i] {
-				skip("browser_open 失败，已跳过")
+				skip("%s 失败，已跳过", m.ToolName)
 				continue
 			}
-			if nav := strings.ToLower(stringArg(args["navigation"])); nav != "" {
+			nav := strings.ToLower(stringArg(args["navigation"]))
+			if nav == "" {
+				nav = strings.ToLower(stringArg(args["action"]))
+			}
+			if nav != "" {
 				switch nav {
 				case "back", "forward", "reload":
 					f.Steps = append(f.Steps, FlowStep{ID: next(), Do: "goto", Navigation: nav})
 				default:
-					skip("browser_open(navigation=%s) 无法录制", nav)
+					skip("%s(navigation=%s) 无法录制", m.ToolName, nav)
 				}
 				continue
 			}
 			rawURL := stringArg(args["url"])
 			if rawURL == "" {
-				skip("browser_open 没有 url，已跳过")
+				skip("%s 没有 url，已跳过", m.ToolName)
 				continue
 			}
 			if !started {
@@ -483,6 +489,11 @@ func BuildFlowFromMessages(msgs []agent.Message, name string, slot int) FlowReco
 		case "browser_tabs":
 			if op := strings.ToLower(stringArg(args["operation"])); op != "" && op != "list" {
 				skip("browser_tabs(%s)：flow 只在一个标签页里跑，多标签操作不录制", op)
+			}
+
+		case "dock_tabs", "dock_close":
+			if m.ToolName == "dock_close" {
+				skip("dock_close：flow 只在一个标签页里跑，关闭标签不录制")
 			}
 
 		case "browser_flow", "browser_flow_batch":

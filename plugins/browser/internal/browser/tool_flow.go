@@ -124,7 +124,7 @@ func (t *FlowTool) Run(ctx context.Context, args json.RawMessage) (agent.ToolRes
 		Content:     out.Content,
 		Data:        mustJSON(data),
 		Attachments: attachments,
-		IsError:     !out.OK && !out.DryRun,
+		IsError:     !out.OK && !out.DryRun && !out.Result.yielded(),
 		Code:        flowErrorCode(out.Result),
 	}, nil
 }
@@ -217,6 +217,7 @@ func (m *Manager) RunFlow(ctx context.Context, req FlowRunRequest) (*FlowRunOutc
 		ResolveFiles: func(paths []string) ([]string, error) {
 			return resolveUploadPaths(paths, scope.WorkspaceDir)
 		},
+		SteerPending: agent.SteerPending,
 	}
 	started := time.Now()
 	res := RunFlow(ctx, h.Page(), &f, 0, nil, opts)
@@ -294,6 +295,9 @@ func flowResultContent(f *Flow, slot int, res *FlowResult) string {
 	var b strings.Builder
 	if res.OK {
 		fmt.Fprintf(&b, "flow %s（slot %d）成功：%d 步，%d tokens", f.Name, slot, len(res.Steps), res.Tokens)
+	} else if res.Yielded {
+		fmt.Fprintf(&b, "yielded_to_new_instruction: flow %s（slot %d）收到新指令，在 step %s 之前停止："+
+			"已执行 %d 步（下列步骤的页面操作已经发生），后续步骤未执行。按新指令决定下一步", f.Name, slot, res.YieldedBefore, len(res.Steps))
 	} else {
 		fmt.Fprintf(&b, "flow %s（slot %d）失败于 step %s：%s", f.Name, slot, res.FailedStep, res.Error)
 	}
@@ -315,9 +319,15 @@ func flowResultContent(f *Flow, slot int, res *FlowResult) string {
 	return b.String()
 }
 
+// yielded 报告流程是否在协作检查点让路（不是失败）。
+func (r *FlowResult) yielded() bool { return r != nil && r.Yielded }
+
 func flowErrorCode(res *FlowResult) agent.Code {
 	if res == nil || res.OK {
 		return ""
+	}
+	if res.Yielded {
+		return agent.Code("yielded_to_new_instruction")
 	}
 	if errors.Is(res.Cause, context.DeadlineExceeded) {
 		return agent.CodeTimeout

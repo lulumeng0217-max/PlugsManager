@@ -166,3 +166,26 @@ func TestBuildFlowUsesActualActActions(t *testing.T) {
 		t.Fatalf("ids = %s %s", f.Steps[0].ID, f.Steps[2].ID)
 	}
 }
+
+// Dock 模式下页面由宿主的 dock_open / dock_navigate 打开:录制要把它们当成 browser_open 一样录。
+func TestBuildFlowRecordsDockOpenAndNavigate(t *testing.T) {
+	msgs := []agent.Message{
+		recCall("dock_open", `{"url":"https://cms.example/"}`), recResult(true, ""),
+		recCall("dock_navigate", `{"id":"T1","url":"https://cms.example/list"}`), recResult(true, ""),
+		recCall("dock_navigate", `{"id":"T1","action":"reload"}`), recResult(true, ""),
+		recCall("dock_tabs", `{}`), recResult(true, ""),
+		recCall("dock_close", `{"id":"T1"}`), recResult(true, ""),
+	}
+	rec := BuildFlowFromMessages(msgs, "dockdemo", 0)
+	f := rec.Flow
+	if f.Start != "https://cms.example/" {
+		t.Fatalf("start = %q", f.Start)
+	}
+	if len(f.Steps) != 2 || f.Steps[0].Do != "goto" || f.Steps[0].URL != "https://cms.example/list" ||
+		f.Steps[1].Do != "goto" || f.Steps[1].Navigation != "reload" {
+		t.Fatalf("steps = %+v", f.Steps)
+	}
+	if len(rec.Skipped) != 1 || !strings.Contains(rec.Skipped[0], "dock_close") {
+		t.Fatalf("skipped = %v", rec.Skipped)
+	}
+}

@@ -37,6 +37,19 @@ import (
 //go:embed instructions.md
 var instructions string
 
+// instructionsStandalone 是没有 Dock(独立 Chrome)时的说明:开页面 / 标签管理由 browser_open /
+// browser_tabs / browser_close 完成。
+//
+//go:embed instructions.standalone.md
+var instructionsStandalone string
+
+func instructionsFor(dock bool) string {
+	if dock {
+		return instructions
+	}
+	return instructionsStandalone
+}
+
 // pluginName 是插件自报的名称。
 const pluginName = "browser"
 
@@ -155,14 +168,14 @@ func (p *plugin) setup(ctx context.Context, h *sdk.Handshake) ([]sdk.Tool, error
 	// @browser 子 Agent 需要 subagents 服务。没授予时只降级(候选列表里不出现),
 	// 工具照常可用;不能因为一个可选能力让整个插件启动失败。
 	if h.HasService("subagents") {
-		h.Agents = []sdk.Agent{browserAgent()}
+		h.Agents = []sdk.Agent{browserAgent(mgr.UsesDock())}
 	} else {
 		p.log().Warn("subagents service not granted, @browser is not offered (add subagents to inject/injectOptional)")
 	}
 
 	// 模型使用说明随工具一起给宿主;浏览器被关闭(没有工具)时不给。宿主没授予 prompt 服务时降级为不带说明,而不是启动失败。
 	if h.HasService("prompt") {
-		h.Instructions = instructions
+		h.Instructions = instructionsFor(mgr.UsesDock())
 	} else {
 		p.log().Warn("prompt service not granted, browser usage instructions are not injected (add prompt to inject)")
 	}
@@ -228,6 +241,12 @@ func (p *plugin) run(ctx context.Context, t agent.Tool, call *sdk.Call) (*sdk.Re
 	ctx = agent.WithScope(ctx, scope)
 	ctx = agent.WithDeps(ctx, agent.Deps{Messages: p.rec.store()})
 	ctx = agent.WithToolOutput(ctx, call.Progress)
+	// C2 协作检查点:内部代码统一用 agent.SteerPending(ctx) 询问"有没有新指令",
+	// 这里把它接到宿主的 host/checkpoint。宿主不支持或调用失败时当作没有新指令,流程照常跑完。
+	ctx = agent.WithSteerProbe(ctx, func(ctx context.Context) bool {
+		pending, err := call.Host.Checkpoint(ctx)
+		return err == nil && pending
+	})
 
 	res, err := t.Run(ctx, call.Args)
 	if err != nil {

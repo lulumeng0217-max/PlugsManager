@@ -7,7 +7,7 @@ package browser_test
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"testing"
 
 	"gitee.com/meng-cl/goagent/agent"
@@ -60,12 +60,21 @@ func TestManagerInjectsHostIntoLaunchConfig(t *testing.T) {
 	ctx := agent.WithScope(context.Background(), agent.RequestScope{
 		UserID: "u", SessionID: "s", TaskID: "t", WorkspaceDir: t.TempDir(),
 	})
-	tl, ok := reg.Get("browser_open")
-	if !ok {
-		t.Fatal("browser_open not registered")
+	// 有 Dock 时开页面 / 标签管理是宿主内置工具,插件只登记页面自动化工具。
+	if !mgr.UsesDock() {
+		t.Fatal("a manager with a host browser should use the Dock")
 	}
-	if _, err := tl.Run(ctx, json.RawMessage(`{"url":"https://example.com"}`)); err != nil {
-		t.Fatalf("browser_open: %v", err)
+	for _, name := range []string{"browser_open", "browser_tabs", "browser_close"} {
+		if _, ok := reg.Get(name); ok {
+			t.Fatalf("%s is registered in Dock mode; the host dock_* tools own it", name)
+		}
+	}
+	if _, ok := reg.Get("browser_act"); !ok {
+		t.Fatal("browser_act not registered")
+	}
+	// 任何要取页面的调用都会触发接管;没有页面时报"找不到页面",不是启动失败。
+	if _, err := mgr.AcquirePage(ctx, agent.RequestScope{UserID: "u", SessionID: "s", TaskID: "t", WorkspaceDir: t.TempDir()}, ""); err != nil && !errors.Is(err, browser.ErrPageNotFound) {
+		t.Fatalf("AcquirePage: %v", err)
 	}
 
 	cfgs := driver.LaunchConfigs()

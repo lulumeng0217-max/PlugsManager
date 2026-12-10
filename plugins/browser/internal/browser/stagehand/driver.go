@@ -1,4 +1,4 @@
-﻿// Package stagehand 是 browser.Driver 的 Stagehand v4 实现。
+// Package stagehand 是 browser.Driver 的 Stagehand v4 实现。
 //
 // 它是整个仓库唯一 import Stagehand SDK 的地方；Manager、工具和安全策略都只依赖
 // agent/browser 里的窄接口，因此以后换 Browserbase / 别的 CDP 驱动不用动上层。
@@ -65,7 +65,8 @@ func NewDriver(opts Options) *Driver {
 // Launch 建立浏览器运行时。
 //
 // Mode=local 启动独立 Chrome；Mode=electron 只 attach 桌面壳的 Dock；
-// Mode=auto（默认）优先 attach，壳不可用时回退独立 Chrome。
+// Mode=auto（默认）宿主提供浏览器能力(在桌面壳里)就只 attach，接管失败直接报错；
+// 没有宿主浏览器能力(CLI / 无壳)才用独立 Chrome。
 func (d *Driver) Launch(ctx context.Context, cfg browser.LaunchConfig) (browser.Runtime, error) {
 	if cfg.Generate == nil {
 		return nil, errors.New("stagehand: 未配置模型回调（browser.Deps.Generate），无法启动")
@@ -80,10 +81,9 @@ func (d *Driver) Launch(ctx context.Context, cfg browser.LaunchConfig) (browser.
 				return nil, errors.New("stagehand: mode=electron 但宿主没有提供浏览器能力（要在桌面壳里运行，或给插件授予 browser 服务）")
 			}
 		} else if sess, err := cfg.Host.Session(ctx); err != nil {
-			if mode == "electron" {
-				return nil, fmt.Errorf("stagehand: 接管桌面壳 Dock 失败: %w", err)
-			}
-			d.logger.Warn("桌面壳 Dock 不可用，回退独立 Chrome", "err", err)
+			// 宿主提供了浏览器能力就说明在桌面壳里:Dock 是唯一的浏览器,
+			// 不再静默回退独立 Chrome(用户看不到的第二个窗口比明确的报错更糟)。
+			return nil, fmt.Errorf("stagehand: 接管桌面壳 Dock 失败: %w", err)
 		} else {
 			return d.launchAttached(ctx, cfg, sess)
 		}

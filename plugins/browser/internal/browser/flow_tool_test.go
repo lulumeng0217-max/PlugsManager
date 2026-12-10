@@ -445,3 +445,59 @@ func TestFlowRejectsMissingVar(t *testing.T) {
 		t.Fatalf("错误应指出缺哪个变量: %s", res.Content)
 	}
 }
+
+// C2：宿主的协作检查点在两步之间报告有新指令，flow 在下一步之前收尾。
+// 已执行的步骤保留在结果里，结果不算失败，code 是 yielded_to_new_instruction。
+func TestFlowYieldsToPendingSteerBetweenSteps(t *testing.T) {
+	dir := t.TempDir()
+	writeFlowFile(t, dir, "demo", `{
+  "version": 1,
+  "name": "demo",
+  "start": "https://example.com/",
+  "steps": [
+    {"id": "fill_a", "do": "fill", "selector": "#a", "value": "33333"},
+    {"id": "submit", "do": "click", "selector": "#btn"}
+  ]
+}`)
+	driver := fake.New(fake.Options{
+		StrictSelectors: true,
+		Selectors: map[string]fake.SelectorState{
+			"#a":   {Count: 1, Visible: true},
+			"#btn": {Count: 1, Visible: true},
+		},
+	})
+	_, tool := newFlowManager(t, dir, driver)
+	probes := 0
+	ctx := agent.WithSteerProbe(flowToolContext(t), func(context.Context) bool {
+		probes++
+		return probes >= 2 // 第一步之前没有新指令，第二步之前有
+	})
+
+	res, err := tool.Run(ctx, json.RawMessage(`{"flow":"demo"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError || res.Code != "yielded_to_new_instruction" {
+		t.Fatalf("result = %+v, want a yielded (non-error) result", res)
+	}
+	if !strings.Contains(res.Content, "submit") {
+		t.Fatalf("content must name the step it stopped before: %s", res.Content)
+	}
+	var payload struct {
+		Result struct {
+			Yielded       bool           `json:"yielded"`
+			YieldedBefore string         `json:"yieldedBefore"`
+			Steps         []flowStepView `json:"steps"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(res.Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(payload.Result.Steps))
+	for _, st := range payload.Result.Steps {
+		ids = append(ids, st.ID)
+	}
+	if !payload.Result.Yielded || payload.Result.YieldedBefore != "submit" || strings.Join(ids, ",") != "start,fill_a" {
+		t.Fatalf("payload = %+v", payload.Result)
+	}
+}

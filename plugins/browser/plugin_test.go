@@ -282,8 +282,10 @@ func TestBrowserAgentIsOfferedWhenSubagentsGranted(t *testing.T) {
 	if d.Name != "browser" || d.MaxTurns != 60 || d.Model != "" {
 		t.Fatalf("definition = %+v", d)
 	}
-	if !slices.Equal(d.Tools, browserAgentTools) {
-		t.Fatalf("tools = %v, want %v", d.Tools, browserAgentTools)
+	// 测试环境没有宿主浏览器(独立 Chrome):插件自己提供标签工具。
+	wantTools := append(append([]string(nil), standaloneTabTools...), browserAgentTools...)
+	if !slices.Equal(d.Tools, wantTools) {
+		t.Fatalf("tools = %v, want %v", d.Tools, wantTools)
 	}
 	if strings.ContainsAny(d.Description, "\r\n") {
 		t.Fatalf("description must be a single line: %q", d.Description)
@@ -293,9 +295,32 @@ func TestBrowserAgentIsOfferedWhenSubagentsGranted(t *testing.T) {
 	}
 	// 子 Agent 的提示词替换父 Agent 的系统提示词,插件说明段不会跟过去,
 	// 所以每个工具都必须在提示词里被提到。
-	for _, name := range browserAgentTools {
+	for _, name := range wantTools {
 		if !strings.Contains(d.Prompt, "`"+name+"`") {
 			t.Errorf("prompt does not mention %s", name)
+		}
+	}
+}
+
+// 有 Dock 时:子 Agent 用宿主的 dock_* 工具开页面,不再有插件自己的 browser_open / tabs / close,
+// 提示词也不能再提它们。
+func TestDockAgentUsesHostTabTools(t *testing.T) {
+	d := browserAgent(true)
+	want := append(append([]string(nil), dockTools...), browserAgentTools...)
+	if !slices.Equal(d.Tools, want) {
+		t.Fatalf("tools = %v, want %v", d.Tools, want)
+	}
+	if n := utf8.RuneCountInString(d.Prompt); n > host.MaxSubagentPromptRunes {
+		t.Fatalf("prompt is %d characters, limit %d", n, host.MaxSubagentPromptRunes)
+	}
+	for _, name := range want {
+		if !strings.Contains(d.Prompt, "`"+name+"`") {
+			t.Errorf("dock prompt does not mention %s", name)
+		}
+	}
+	for _, name := range standaloneTabTools {
+		if strings.Contains(d.Prompt, name) || strings.Contains(instructions, name) {
+			t.Errorf("dock-mode text still mentions %s", name)
 		}
 	}
 }
@@ -427,14 +452,23 @@ func TestInstructionsSkippedWithoutPromptGrantOrWhenDisabled(t *testing.T) {
 }
 
 func TestInstructionsFitPromptLimitAndNameEveryTool(t *testing.T) {
-	if n := utf8.RuneCountInString(strings.TrimSpace(instructions)); n > host.MaxPromptSectionRunes {
-		t.Fatalf("instructions are %d characters, limit %d", n, host.MaxPromptSectionRunes)
+	common := []string{"browser_act", "browser_observe", "browser_extract", "browser_screenshot", "browser_flow",
+		"browser_flow_batch", "browser_flow_record", "browser_wait", "browser_upload", "browser_viewport"}
+	cases := map[string]struct {
+		text string
+		tabs []string
+	}{
+		"dock":       {instructions, dockTools},
+		"standalone": {instructionsStandalone, standaloneTabTools},
 	}
-	for _, name := range []string{"browser_tabs", "browser_open", "browser_act", "browser_observe",
-		"browser_extract", "browser_screenshot", "browser_close", "browser_flow", "browser_flow_batch", "browser_flow_record",
-		"browser_wait", "browser_upload", "browser_viewport"} {
-		if !strings.Contains(instructions, "`"+name+"`") {
-			t.Errorf("instructions do not mention %s", name)
+	for mode, c := range cases {
+		if n := utf8.RuneCountInString(strings.TrimSpace(c.text)); n > host.MaxPromptSectionRunes {
+			t.Fatalf("%s instructions are %d characters, limit %d", mode, n, host.MaxPromptSectionRunes)
+		}
+		for _, name := range append(append([]string(nil), common...), c.tabs...) {
+			if !strings.Contains(c.text, "`"+name+"`") {
+				t.Errorf("%s instructions do not mention %s", mode, name)
+			}
 		}
 	}
 }

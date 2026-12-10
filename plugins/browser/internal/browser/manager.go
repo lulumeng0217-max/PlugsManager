@@ -199,6 +199,12 @@ func New(cfg Config, deps Deps) (*Manager, error) {
 // Config 返回补齐默认值后的配置，供组合根记录日志。
 func (m *Manager) Config() Config { return m.cfg }
 
+// UsesDock 报告浏览器是不是宿主桌面壳的 Dock：有宿主浏览器能力且没有强制 mode=local。
+// 为真时页面的打开 / 列出 / 关闭由宿主内置工具负责，插件只提供页面自动化。
+func (m *Manager) UsesDock() bool {
+	return m.deps.Host != nil && m.cfg.AttachMode() != "local"
+}
+
 // Policy 返回 URL 策略，工具层复用同一个实例。
 func (m *Manager) policyCheck(raw string) error { return m.policy.Check(raw) }
 
