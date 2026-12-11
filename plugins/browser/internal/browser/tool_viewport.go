@@ -37,7 +37,8 @@ func (*ViewportTool) Name() string { return "browser_viewport" }
 func (*ViewportTool) Description() string {
 	return "设置当前标签页的视口大小（CSS 像素），用于响应式页面：桌面版列表用 1440×900，" +
 		"手机版排版用 390×844；也可以用来让截图尺寸固定。设置会一直生效到再次修改或标签关闭。" +
-		"改完尺寸后建议先 browser_wait 再截图/抽取，让页面按新宽度重排完成。"
+		"改完尺寸后建议先 browser_wait 再截图/抽取，让页面按新宽度重排完成。" +
+		"在 Dock 里由应用按这个尺寸排版，栏位放不下时用户横向滚动、截图仍是完整视口（device_scale_factor 不生效）。"
 }
 
 func (*ViewportTool) Schema() json.RawMessage { return viewportSchema }

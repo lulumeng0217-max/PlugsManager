@@ -11,6 +11,7 @@
 - `browser_wait` 是唯一的等待原语，不花 token：`mode=selector` 等元素出现/消失，`mode=load` 等加载状态（默认 `domcontentloaded`；后台 SPA 的 `networkidle` 常到不了，超时返回可继续读取），`mode=function` 轮询 JS。点击提交、翻页、切换筛选之后先 wait 再读，不要靠反复截图撞状态。
 - `browser_upload` 给 `<input type=file>` 挂本地文件（`selector` + `paths`，路径必须在当前工作区内）；挂完通常还要一次 `browser_act` 点保存/提交。
 - `browser_viewport` 设当前标签的视口（CSS 像素：桌面 1440×900、手机 390×844）。它是页级设置、一直生效，用来让响应式站点按预期排版，或让截图尺寸固定；改完先 `browser_wait` 等重排，桌面任务做完记得设回来。
+- 截图被窄栏裁掉时把 `browser_viewport` 设成 1440×900 再截；找元素优先 `browser_observe`。
 - `browser_extract` returns JSON; give it a clear instruction and, when useful, a `fields` hint. `browser_screenshot` attaches an image to the conversation, and when the current model supports vision the screenshot is also shown to you on the next turn (downscaled, one image per tool result). A failed `browser_act` automatically attaches a screenshot of the page state, so read it before retrying blindly.
 - `browser_screenshot(format=pdf)` 走 Chrome 打印管线导出 PDF，适合做交付物；`dock_navigate(action=back|forward|reload)` 处理标签历史与刷新。
 - `browser_flow` 执行固化流程（`<name>.flow.json`，先找工作区 `flows/` 再找全局）：selector 优先、`fallback.act` 兜底，学到的选择器写回 `<name>.lock.json`，不需要确认。返回每步 `via=selector|act|cache` 与 token；`dry_run=true` 只导航并校验 selector（报 `missing` / `unverified`）。extract 结果 24h 内命中缓存，要最新数据传 `refresh=true`。

@@ -87,6 +87,11 @@ func (s sdkHost) Navigate(ctx context.Context, id, url string) error {
 	return s.h.BrowserNavigate(ctx, id, url)
 }
 
+func (s sdkHost) SetViewport(ctx context.Context, id string, width, height int) error {
+	_, err := s.h.BrowserSetViewport(ctx, id, width, height)
+	return err
+}
+
 func (s sdkHost) PublishExtension(ctx context.Context, dir string) (string, string, error) {
 	return s.h.BrowserPublishExtension(ctx, dir)
 }

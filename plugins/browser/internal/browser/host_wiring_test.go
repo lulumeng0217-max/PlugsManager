@@ -41,6 +41,7 @@ func (fakeHost) PublishExtension(context.Context, string) (string, string, error
 	return "ext-1", "1.0.0", nil
 }
 
+func (fakeHost) SetViewport(context.Context, string, int, int) error { return nil }
 func (fakeHost) ReloadExtension(_ context.Context, id string) (string, error) { return id, nil }
 
 func TestManagerInjectsHostIntoLaunchConfig(t *testing.T) {

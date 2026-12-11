@@ -1584,11 +1584,18 @@ func (p *page) WaitForLoad(ctx context.Context, state string, timeout time.Durat
 	return wrapErr(p.p.WaitForLoadState(ctx, st, ms))
 }
 
+// waitPollInterval 是 WaitForFunction 在页面里重算表达式的间隔（毫秒）。
+const waitPollInterval = 200
+
 // WaitForFunction 在页面里轮询一段 JS 表达式，直到它返回真值。
 //
 // 轮询发生在浏览器内，导航后会自动恢复；比“固定 sleep 再截图”可靠得多。
+//
+// 用定时轮询而不是默认的 requestAnimationFrame：Dock 里不在栏位上显示的标签
+// （flow 在后台开的标签、用户切走的标签）不出帧，rAF 永远不触发，等待只会超时。
 func (p *page) WaitForFunction(ctx context.Context, expression string, timeout time.Duration) error {
-	opts := &sh.PageWaitForFunctionOptions{}
+	polling := sh.IntervalPolling(waitPollInterval)
+	opts := &sh.PageWaitForFunctionOptions{Polling: &polling}
 	if timeout > 0 {
 		v := int(timeout / time.Millisecond)
 		opts.Timeout = &v
@@ -1614,7 +1621,17 @@ func (p *page) SetFiles(ctx context.Context, selector string, paths []string, ti
 //
 // 它是页级设置、会一直生效，直到再次修改或标签页关闭；响应式页面（CMS 列表在窄屏
 // 会变成汉堡菜单）和“截图尺寸固定”的场景都靠它。
+//
+// Dock（attach）模式下视口归壳管：壳按这个尺寸布局并缩放进栏位，这里只转交给宿主，
+// 不自己发 CDP 的设备尺寸覆盖（那会和壳的缩放互相打架）；deviceScaleFactor 由壳决定。
 func (p *page) SetViewport(ctx context.Context, width, height int, deviceScaleFactor float64) error {
+	if p.rt != nil && p.rt.attach && p.rt.host != nil {
+		tabID := p.rt.tabFor(p.p.PageID())
+		if tabID == "" {
+			return fmt.Errorf("setViewport: 找不到页面 %s 对应的 Dock 标签", p.p.PageID())
+		}
+		return wrapErr(p.rt.host.SetViewport(ctx, tabID, width, height))
+	}
 	opts := &sh.PageSetViewportSizeOptions{}
 	if deviceScaleFactor > 0 {
 		v := deviceScaleFactor

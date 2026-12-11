@@ -32,6 +32,10 @@ type Host interface {
 	// LabelTab 改写标签归属;owner 为空表示释放。
 	LabelTab(ctx context.Context, id, owner, label string) error
 	Navigate(ctx context.Context, id, url string) error
+	// SetViewport 让壳按 width×height(CSS px)给网页布局,并缩放进 Dock 栏位:
+	// 用户看到的画面、截图与点击坐标一致。Dock 模式下视口只能走这里,驱动不能自己
+	// 用 CDP 改设备尺寸,否则会和壳的缩放互相覆盖。width 为 0 表示恢复壳的默认。
+	SetViewport(ctx context.Context, id string, width, height int) error
 
 	// PublishExtension 把未打包扩展目录交给宿主装进壳;扩展归属由宿主盖章。
 	PublishExtension(ctx context.Context, dir string) (id, version string, err error)
