@@ -4,6 +4,9 @@ package main
 //
 // 这是插件里唯一跟 JSON-RPC 打交道的地方:internal/browser 与 stagehand 都不认识
 // sdk,也不认识 Electron。要换宿主实现(比如测试里的内存版)只换这一层。
+//
+// 每台浏览器是壳里一个独立分区。sdkHost 带一个浏览器名(空 = 默认那台 main),
+// 所有调用都发往这一台;Manager 按 slot 用 ForBrowser 取各自的视图。
 
 import (
 	"context"
@@ -15,17 +18,40 @@ import (
 
 type sdkHost struct {
 	h *sdk.Host
+	// browser 是这个视图固定的壳浏览器名;空 = 默认那台。
+	browser string
 }
 
-var _ browser.Host = sdkHost{}
+var (
+	_ browser.Host          = sdkHost{}
+	_ browser.HostFactory   = sdkHost{}
+	_ browser.SessionBinder = sdkHost{}
+)
+
+// BindSession 向壳要会话 key 绑定的浏览器。壳是唯一的分配者，宿主的 dock_open 与这里的
+// browser_* 问同一个 key 得到同一台，所以两边开的标签在同一个浏览器里。
+func (s sdkHost) BindSession(ctx context.Context, key string) (string, bool, error) {
+	b, err := s.h.BrowserBind(ctx, key)
+	if err != nil {
+		return "", false, err
+	}
+	return b.Browser, b.Shared, nil
+}
+
+// ReleaseSession 会话结束时把浏览器还给壳。
+func (s sdkHost) ReleaseSession(ctx context.Context, key string) error {
+	return s.h.BrowserReleaseBinding(ctx, key)
+}
+
+// ForBrowser 返回固定在 name 这台浏览器上的 Host。
+func (s sdkHost) ForBrowser(name string) browser.Host {
+	return sdkHost{h: s.h, browser: name}
+}
 
 func hostTabs(tabs []sdk.BrowserTab) []browser.HostTab {
 	out := make([]browser.HostTab, 0, len(tabs))
 	for _, t := range tabs {
-		out = append(out, browser.HostTab{
-			ID: t.ID, TargetID: t.TargetID, Title: t.Title, URL: t.URL,
-			Loading: t.Loading, Owner: t.Owner, Label: t.Label,
-		})
+		out = append(out, hostTab(t))
 	}
 	return out
 }
@@ -33,12 +59,12 @@ func hostTabs(tabs []sdk.BrowserTab) []browser.HostTab {
 func hostTab(t sdk.BrowserTab) browser.HostTab {
 	return browser.HostTab{
 		ID: t.ID, TargetID: t.TargetID, Title: t.Title, URL: t.URL,
-		Loading: t.Loading, Owner: t.Owner, Label: t.Label,
+		Loading: t.Loading, Owner: t.Owner, Label: t.Label, Browser: t.Browser,
 	}
 }
 
 func (s sdkHost) Session(ctx context.Context) (browser.HostSession, error) {
-	sess, err := s.h.BrowserSession(ctx)
+	sess, err := s.h.BrowserSession(ctx, s.browser)
 	if err != nil {
 		return browser.HostSession{}, err
 	}
@@ -52,7 +78,7 @@ func (s sdkHost) Session(ctx context.Context) (browser.HostSession, error) {
 }
 
 func (s sdkHost) Tabs(ctx context.Context) ([]browser.HostTab, error) {
-	tabs, err := s.h.BrowserTabs(ctx)
+	tabs, err := s.h.BrowserTabs(ctx, s.browser)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +86,7 @@ func (s sdkHost) Tabs(ctx context.Context) ([]browser.HostTab, error) {
 }
 
 func (s sdkHost) OpenTab(ctx context.Context, url, owner, label string) (browser.HostTab, error) {
-	tab, err := s.h.BrowserOpenTab(ctx, url, owner, label)
+	tab, err := s.h.BrowserOpenTab(ctx, url, owner, label, s.browser)
 	if err != nil {
 		return browser.HostTab{}, err
 	}
@@ -93,9 +119,9 @@ func (s sdkHost) SetViewport(ctx context.Context, id string, width, height int) 
 }
 
 func (s sdkHost) PublishExtension(ctx context.Context, dir string) (string, string, error) {
-	return s.h.BrowserPublishExtension(ctx, dir)
+	return s.h.BrowserPublishExtension(ctx, dir, s.browser)
 }
 
 func (s sdkHost) ReloadExtension(ctx context.Context, id string) (string, error) {
-	return s.h.BrowserReloadExtension(ctx, id)
+	return s.h.BrowserReloadExtension(ctx, id, s.browser)
 }

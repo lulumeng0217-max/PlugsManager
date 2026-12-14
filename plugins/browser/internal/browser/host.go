@@ -64,4 +64,6 @@ type HostTab struct {
 	// Owner/Label 是插件记在壳里的归属:哪个会话开的、标签名。
 	Owner string
 	Label string
+	// Browser 是标签所在的壳浏览器;空 = 默认那台 main。
+	Browser string
 }

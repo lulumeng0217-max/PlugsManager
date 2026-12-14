@@ -62,7 +62,10 @@ type cdpClientOptions struct {
 	extensionDir             string
 	localExtensionDir        func() (string, error)
 	extensionID              string
-	preloadedExtension       bool
+	// pageTargetID 是这台浏览器里任意一个页面的 target id：同一个扩展装进了多个
+	// 浏览器上下文（Electron 的多个分区）时，用它所在的上下文挑 service worker。
+	pageTargetID       string
+	preloadedExtension bool
 	serviceWorkerURLIncludes string
 	pollInterval             time.Duration
 	activationDelay          time.Duration
@@ -119,6 +122,9 @@ type cdpTargetInfo struct {
 	Type     string `json:"type"`
 	Title    string `json:"title"`
 	URL      string `json:"url"`
+	// BrowserContextID 区分 Electron 里不同 session 分区：同一个扩展装进每个分区后
+	// 扩展 ID 相同，service worker 只能靠它分辨属于哪台浏览器。
+	BrowserContextID string `json:"browserContextId,omitempty"`
 }
 
 type cdpInstalledExtension struct {
@@ -347,10 +353,18 @@ func (c *cdpClient) initialize(ctx context.Context, options cdpClientOptions) er
 	if extensionID == "" {
 		return errors.New("Stagehand extension ID was not resolved")
 	}
-	serviceWorker, err = c.waitForServiceWorker(
+	contextID := ""
+	if options.pageTargetID != "" {
+		contextID, err = c.contextOfTarget(ctx, options.pageTargetID, options.pollInterval)
+		if err != nil {
+			return err
+		}
+	}
+	serviceWorker, err = c.waitForServiceWorkerIn(
 		ctx,
 		extensionID,
 		options.serviceWorkerURLIncludes,
+		contextID,
 		options.activationDelay,
 		options.pollInterval,
 	)
@@ -951,6 +965,49 @@ func (c *cdpClient) waitForServiceWorker(
 	activationDelay time.Duration,
 	pollInterval time.Duration,
 ) (cdpTargetInfo, error) {
+	return c.waitForServiceWorkerIn(ctx, extensionID, urlIncludes, "", activationDelay, pollInterval)
+}
+
+// contextOfTarget 返回某个 target 所在的浏览器上下文 id。目标还没出现时按 pollInterval 轮询，
+// 直到 ctx 结束。
+func (c *cdpClient) contextOfTarget(ctx context.Context, targetID string, pollInterval time.Duration) (string, error) {
+	var last []cdpTargetInfo
+	for {
+		targets, err := c.getTargets(ctx)
+		if err != nil {
+			return "", err
+		}
+		last = targets
+		for _, target := range targets {
+			if target.TargetID == targetID {
+				if target.BrowserContextID == "" {
+					return "", fmt.Errorf("target %s has no browserContextId", targetID)
+				}
+				return target.BrowserContextID, nil
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf(
+				"find browser context of page target %s: %w; observed targets: %s",
+				targetID, err, formatCDPTargets(last),
+			)
+		}
+		if err := waitForCDPPoll(ctx, pollInterval); err != nil {
+			continue
+		}
+	}
+}
+
+// waitForServiceWorkerIn 与 waitForServiceWorker 相同，但 contextID 非空时只认这个浏览器
+// 上下文里的 service worker；唤醒用的页面也建在同一个上下文里。
+func (c *cdpClient) waitForServiceWorkerIn(
+	ctx context.Context,
+	extensionID string,
+	urlIncludes string,
+	contextID string,
+	activationDelay time.Duration,
+	pollInterval time.Duration,
+) (cdpTargetInfo, error) {
 	startedAt := time.Now()
 	var (
 		lastTargets        []cdpTargetInfo
@@ -979,7 +1036,8 @@ func (c *cdpClient) waitForServiceWorker(
 		}
 		lastTargets = targets
 		for _, target := range targets {
-			if isStagehandServiceWorker(target, extensionID, urlIncludes) {
+			if isStagehandServiceWorker(target, extensionID, urlIncludes) &&
+				(contextID == "" || target.BrowserContextID == contextID) {
 				return target, nil
 			}
 		}
@@ -989,15 +1047,19 @@ func (c *cdpClient) waitForServiceWorker(
 			var activation struct {
 				TargetID string `json:"targetId"`
 			}
+			wakeParams := map[string]any{
+				"url": fmt.Sprintf(
+					"chrome-extension://%s/wake-service-worker.html",
+					extensionID,
+				),
+			}
+			if contextID != "" {
+				wakeParams["browserContextId"] = contextID
+			}
 			if c.sendCommand(
 				ctx,
 				"Target.createTarget",
-				map[string]any{
-					"url": fmt.Sprintf(
-						"chrome-extension://%s/wake-service-worker.html",
-						extensionID,
-					),
-				},
+				wakeParams,
 				"",
 				&activation,
 			) == nil {

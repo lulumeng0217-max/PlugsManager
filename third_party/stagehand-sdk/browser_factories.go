@@ -53,6 +53,11 @@ type LocalBrowserConnectOptions struct {
 	// that load the extension themselves and do not implement
 	// Extensions.getExtensions / Extensions.loadUnpacked.
 	ExtensionID string
+	// PageTargetID is the target id of any page in the browser context to drive.
+	// Electron can load the same extension into several session partitions; they
+	// share one CDP endpoint and one extension ID, so the service worker is picked
+	// from the context this page lives in. Empty keeps the first match.
+	PageTargetID string
 }
 
 // BrowserbaseClientOptions configures the HTTP client Stagehand uses for
@@ -136,6 +141,7 @@ type connectBrowserOptions struct {
 	extensionDir       string
 	localExtension     bool
 	extensionID        string
+	pageTargetID       string
 	preloadedExtension bool
 	afterConnect       func(context.Context, browserCommandSender) error
 	workerCDPURL       string
@@ -249,6 +255,7 @@ func connectLocalBrowserWithDependencies(ctx context.Context, options LocalBrows
 		opts.localExtension = false
 		opts.extensionID = id
 	}
+	opts.pageTargetID = strings.TrimSpace(options.PageTargetID)
 	return connectBrowser(lifecycleCtx, opts, dependencies)
 }
 
@@ -383,6 +390,7 @@ func connectBrowser(ctx context.Context, options connectBrowserOptions, dependen
 		cdpURL:  options.source.cdpURL, extensionDir: options.extensionDir,
 		localExtensionDir: localExtensionDir,
 		extensionID:       options.extensionID, preloadedExtension: options.preloadedExtension,
+		pageTargetID:      options.pageTargetID,
 		serviceWorkerURLIncludes: "service-worker.js",
 	})
 	if err == nil && options.afterConnect != nil {

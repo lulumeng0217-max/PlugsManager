@@ -266,7 +266,8 @@ func (m *Manager) launchConfig(scope agent.RequestScope, slot int, gate *modelGa
 	}
 	return LaunchConfig{
 		Mode: m.cfg.AttachMode(),
-		Host: m.deps.Host,
+		// 每个 slot 对应壳里一台独立浏览器：Host 已绑定到它，驱动照旧调 Session / OpenTab。
+		Host: hostFor(m.deps.Host, slot),
 
 		ExecutablePath:      m.cfg.ExecutablePath,
 		Headless:            m.cfg.Headless,
@@ -352,9 +353,10 @@ func (m *Manager) acquireRuntime(ctx context.Context, scope agent.RequestScope, 
 	if err := m.checkSlot(slot); err != nil {
 		return nil, err
 	}
-	// Dock 模式只有一个浏览器（应用窗口右侧那一栏），没有独立 profile / 槽位。
-	if slot > 1 && m.deps.Host != nil && m.cfg.AttachMode() != "local" {
-		return nil, fmt.Errorf("%w: %d（Dock 模式只支持 slot=1）", ErrInvalidSlot, slot)
+	// Dock 模式下每个 slot 是壳里一台独立浏览器（独立分区 / 登录态）。宿主不支持多浏览器
+	// （旧壳 / 测试里的内存宿主）时仍只有 slot=1。
+	if slot > 1 && m.deps.Host != nil && m.cfg.AttachMode() != "local" && !supportsMultiBrowser(m.deps.Host) {
+		return nil, fmt.Errorf("%w: %d（宿主不支持多浏览器，Dock 模式只支持 slot=1）", ErrInvalidSlot, slot)
 	}
 	key := m.runtimeKey(scope, slot)
 	workspace := m.workspaceKey(scope)
@@ -647,7 +649,7 @@ func (m *Manager) AcquirePageIn(ctx context.Context, scope agent.RequestScope, r
 		return m.lockPage(ur, ps, sessionKey(scope))
 	}
 
-	slot = m.resolveSlot(scope, slot)
+	slot = m.resolveSlot(ctx, scope, slot)
 	ur, err := m.runtimeWithPages(ctx, scope, slot)
 	if err != nil {
 		return nil, err
@@ -724,16 +726,43 @@ func (m *Manager) sessionRuntimes(scope agent.RequestScope) []*userRuntime {
 	return out
 }
 
-// resolveSlot：显式槽位优先，否则用会话最近使用的槽位，最后回落到 1。
-func (m *Manager) resolveSlot(scope agent.RequestScope, slot int) int {
+// resolveSlot：显式槽位优先；Dock 模式下没指定就向壳要本会话绑定的那台浏览器（并发的会话
+// 各拿到不同的，互不抢焦点）；否则用会话最近使用的槽位，最后回落到 1。
+func (m *Manager) resolveSlot(ctx context.Context, scope agent.RequestScope, slot int) int {
 	if slot > 0 {
 		return slot
+	}
+	if s := m.boundSlot(ctx, scope); s > 0 {
+		return s
 	}
 	m.mu.Lock()
 	s := m.sessionSlots[sessionKey(scope)]
 	m.mu.Unlock()
 	if s <= 0 {
 		return 1
+	}
+	return s
+}
+
+// boundSlot 问壳「这个会话该用哪台浏览器」，转成 slot。只在 Dock 模式且宿主支持绑定时生效；
+// 问不到（旧壳 / 出错 / 认不出名字）返回 0，调用方退回原来的会话最近槽位。
+// 子代理沿用根会话 id，所以同一棵会话树始终在同一台。
+func (m *Manager) boundSlot(ctx context.Context, scope agent.RequestScope) int {
+	if !m.UsesDock() {
+		return 0
+	}
+	binder, ok := m.deps.Host.(SessionBinder)
+	if !ok {
+		return 0
+	}
+	name, _, err := binder.BindSession(ctx, sessionKey(scope))
+	if err != nil {
+		m.logger.Warn("向壳要会话绑定的浏览器失败，沿用最近槽位", "session", sessionKey(scope), "err", err)
+		return 0
+	}
+	s := SlotOfBrowser(name)
+	if s < 1 || s > m.cfg.MaxBrowsers {
+		return 0
 	}
 	return s
 }
@@ -745,7 +774,7 @@ func (m *Manager) NewPage(ctx context.Context, scope agent.RequestScope, rawURL,
 
 // NewPageIn 在指定槽位新建标签页并设为活跃。返回的 handle 已加锁，调用方必须 Release。
 func (m *Manager) NewPageIn(ctx context.Context, scope agent.RequestScope, rawURL, label string, slot int) (*PageHandle, error) {
-	slot = m.resolveSlot(scope, slot)
+	slot = m.resolveSlot(ctx, scope, slot)
 	ur, err := m.runtimeWithPages(ctx, scope, slot)
 	if err != nil {
 		return nil, err
@@ -946,6 +975,7 @@ func (m *Manager) CloseSession(ctx context.Context, scope agent.RequestScope) er
 	}
 	delete(m.sessionSlots, session)
 	m.mu.Unlock()
+	m.releaseBinding(ctx, scope)
 
 	var errs []error
 	shut := make(map[*pageState]bool)
@@ -973,6 +1003,21 @@ func (m *Manager) CloseSession(ctx context.Context, scope agent.RequestScope) er
 		ps.mu.Unlock()
 	}
 	return errors.Join(errs...)
+}
+
+// releaseBinding 会话结束时把它占的浏览器还给壳，别的会话马上就能拿到。失败只记日志：
+// 租约到期壳也会自己回收。
+func (m *Manager) releaseBinding(ctx context.Context, scope agent.RequestScope) {
+	if !m.UsesDock() {
+		return
+	}
+	binder, ok := m.deps.Host.(SessionBinder)
+	if !ok {
+		return
+	}
+	if err := binder.ReleaseSession(ctx, sessionKey(scope)); err != nil {
+		m.logger.Warn("释放会话绑定的浏览器失败（壳会按租约回收）", "session", sessionKey(scope), "err", err)
+	}
 }
 
 // Close 关闭所有运行时。可重复调用。

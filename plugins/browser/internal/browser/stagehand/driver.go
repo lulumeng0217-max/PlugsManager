@@ -173,7 +173,13 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig, s
 	}
 
 	cdpURL := sess.CDPURL
-	bs, client, err := d.initAttached(ctx, cfg, cdpURL, extensionID)
+	// 壳里多台浏览器共用一个 CDP 端点、一个扩展 id，service worker 只能靠它所在的
+	// 浏览器上下文分辨。拿这台浏览器里的一个页面当锚点（没有就让壳开一个空白标签）。
+	anchor, anchorTab, err := d.anchorTarget(ctx, cfg, sess)
+	if err != nil {
+		return nil, err
+	}
+	bs, client, err := d.initAttached(ctx, cfg, cdpURL, extensionID, anchor)
 	if err != nil && extensionStuck(err) {
 		// 扩展里的运行时是单例：上一次初始化卡住、或上一个插件进程没关就退出了，
 		// 之后每次都会立刻报错。让宿主重启扩展再试一次（同一个目录，ID 不变）。
@@ -185,9 +191,10 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig, s
 		if next != "" {
 			extensionID = next
 		}
-		bs, client, err = d.initAttached(ctx, cfg, cdpURL, extensionID)
+		bs, client, err = d.initAttached(ctx, cfg, cdpURL, extensionID, anchor)
 	}
 	if err != nil {
+		d.dropAnchor(ctx, cfg, anchorTab)
 		return nil, fmt.Errorf("%w%s", withExtensionHint(err, extensionVersion, pluginVersion), describeTargets(ctx, cdpURL))
 	}
 	bc, err := bs.Context()
@@ -262,11 +269,40 @@ func (d *Driver) publishBundledExtension(ctx context.Context, host browser.Host)
 const attachInitTimeout = 20 * time.Second
 
 // initAttached 连接壳的 CDP 并在扩展里初始化 Stagehand，整体限时 attachInitTimeout。
-func (d *Driver) initAttached(ctx context.Context, cfg browser.LaunchConfig, cdpURL, extensionID string) (*sh.Browser, *sh.Stagehand, error) {
+// anchorTarget 返回这台浏览器里一个页面的 CDP target id，供 SDK 挑对 service worker。
+// 浏览器里已经有网页标签就直接用；没有就让壳开一个空白标签（返回它，接管失败时收掉）。
+func (d *Driver) anchorTarget(ctx context.Context, cfg browser.LaunchConfig, sess browser.HostSession) (string, *browser.HostTab, error) {
+	for _, tab := range sess.Tabs {
+		if tab.TargetID != "" {
+			return tab.TargetID, nil, nil
+		}
+	}
+	tab, err := cfg.Host.OpenTab(ctx, "about:blank", "", "")
+	if err != nil {
+		return "", nil, fmt.Errorf("stagehand: 给这台浏览器开锚点标签失败: %w", err)
+	}
+	if tab.TargetID == "" {
+		_ = cfg.Host.CloseTab(context.WithoutCancel(ctx), tab.ID)
+		return "", nil, fmt.Errorf("stagehand: 壳没有给出锚点标签的 CDP target")
+	}
+	return tab.TargetID, &tab, nil
+}
+
+// dropAnchor 接管失败时收掉自己开的锚点标签；成功时它就是这台浏览器的第一个标签，留着。
+func (d *Driver) dropAnchor(ctx context.Context, cfg browser.LaunchConfig, tab *browser.HostTab) {
+	if tab == nil || cfg.Host == nil {
+		return
+	}
+	if err := cfg.Host.CloseTab(context.WithoutCancel(ctx), tab.ID); err != nil {
+		d.logger.Warn("收锚点标签失败", "tab", tab.ID, "err", err)
+	}
+}
+
+func (d *Driver) initAttached(ctx context.Context, cfg browser.LaunchConfig, cdpURL, extensionID, pageTargetID string) (*sh.Browser, *sh.Stagehand, error) {
 	initCtx, cancel := context.WithTimeout(ctx, attachInitTimeout)
 	defer cancel()
 	bs, err := sh.ConnectLocalBrowser(initCtx, sh.LocalBrowserConnectOptions{
-		CDPURL: cdpURL, ExtensionID: extensionID,
+		CDPURL: cdpURL, ExtensionID: extensionID, PageTargetID: pageTargetID,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("stagehand: 连接桌面壳 CDP 失败（扩展 %s）: %w", extensionID, err)

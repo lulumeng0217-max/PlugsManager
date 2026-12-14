@@ -43,7 +43,8 @@ func (*OpenTool) Description() string {
 		"同一会话的标签会一直保留：先用 browser_tabs(list) 看已有标签，同站点同功能就传它的 page_id 复用，" +
 		"不同站点或要并排保留的另一个功能再用 new_tab=true。" +
 		"navigation=back / forward / reload 走标签历史或刷新，不需要 url。" +
-		"需要第二个浏览器（独立 cookie / 独立登录）时传 slot=2（最多 maxBrowsers 个槽位；Dock 模式只支持 1 个）；" +
+		"需要第二个浏览器（独立 cookie / 独立登录）时传 slot=2（最多 maxBrowsers 个槽位）；" +
+		"桌面壳里每个会话默认分到自己的那台浏览器（并发的会话互不抢焦点），不用自己传 slot；" +
 		"返回 page_id、标题和最终 URL，后续用 page_id 在 browser_act / browser_observe / browser_extract / browser_screenshot 里指定页面。"
 }
 
