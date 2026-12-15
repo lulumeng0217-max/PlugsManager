@@ -40,6 +40,13 @@ type SessionBinder interface {
 	ReleaseSession(ctx context.Context, key string) error
 }
 
+// BusyReporter 是宿主的可选能力:把「某台浏览器正在被自动化操作」用心跳告诉壳
+// (壳按 TTL 过期,面板/chip 据此显示「正在操作」)。不实现时退回壳的活动时间近似。
+type BusyReporter interface {
+	// ReportBusy busy=true 续命,false 立即清除;browser 为空时宿主按 key 查绑定。
+	ReportBusy(ctx context.Context, key, browser string, busy bool) error
+}
+
 // SlotOfBrowser 把壳浏览器名还原成 slot:main = 1,slot-N = N,认不出来返回 0。
 func SlotOfBrowser(name string) int {
 	name = strings.TrimSpace(name)

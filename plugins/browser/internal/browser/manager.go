@@ -64,7 +64,24 @@ type Manager struct {
 
 	stopReaper chan struct{}
 	reaperDone chan struct{}
+
+	// busy 是每台浏览器当前未释放的页面句柄数(会话 → 浏览器名):>0 = 正在操作。
+	// runBusyHeartbeat 周期性把它报给壳(BusyReporter),状态一变立刻报一次。
+	busy     map[string]busyEntry
+	busyKick chan struct{}
+	stopBusy chan struct{}
+	busyDone chan struct{}
 }
+
+type busyEntry struct {
+	count int
+	key   string
+}
+
+const (
+	busyHeartbeatInterval = 2 * time.Second
+	busyHeartbeatTimeout  = 2 * time.Second
+)
 
 type userRuntime struct {
 	// key 是 Chrome profile 目录（工作区 + 槽位）：同一个 profile 只能有一个 Chrome 进程，
@@ -129,7 +146,106 @@ func (h *PageHandle) Release() {
 		return
 	}
 	h.ps.mu.Unlock()
+	if h.ur != nil {
+		h.m.clearBusy(h.ur.slot)
+	}
 	h.m.release(h.ur)
+}
+
+// markBusy / clearBusy 维护「某台浏览器正在被操作」的句柄计数：拿到页面句柄 = 开始，
+// Release = 结束。同一台可能被多个会话并发用(共享 main)，按浏览器聚合。
+func (m *Manager) markBusy(slot int, session string) {
+	if !m.UsesDock() {
+		return
+	}
+	name := BrowserForSlot(slot)
+	m.mu.Lock()
+	entry := m.busy[name]
+	entry.count++
+	entry.key = session
+	m.busy[name] = entry
+	m.mu.Unlock()
+	m.kickBusy()
+}
+
+func (m *Manager) clearBusy(slot int) {
+	if !m.UsesDock() {
+		return
+	}
+	name := BrowserForSlot(slot)
+	m.mu.Lock()
+	entry, ok := m.busy[name]
+	if ok {
+		entry.count--
+		if entry.count <= 0 {
+			delete(m.busy, name)
+		} else {
+			m.busy[name] = entry
+		}
+	}
+	m.mu.Unlock()
+	if ok {
+		m.kickBusy()
+	}
+}
+
+func (m *Manager) kickBusy() {
+	select {
+	case m.busyKick <- struct{}{}:
+	default:
+	}
+}
+
+// runBusyHeartbeat 把「正在操作」心跳报给壳：状态一变立刻报，之后每 2 秒续命；
+// 空闲时发一次 busy=false。宿主不支持 BusyReporter 时什么也不做(退回壳的时间近似)。
+func (m *Manager) runBusyHeartbeat() {
+	defer close(m.busyDone)
+	reporter, _ := m.deps.Host.(BusyReporter)
+	reported := make(map[string]string) // browser → 最后一次上报用的会话 key
+	flush := func() {
+		if reporter == nil || !m.UsesDock() {
+			return
+		}
+		active := make(map[string]busyEntry)
+		m.mu.Lock()
+		for name, entry := range m.busy {
+			if entry.count > 0 {
+				active[name] = entry
+			}
+		}
+		m.mu.Unlock()
+		for name, entry := range active {
+			ctx, cancel := context.WithTimeout(context.Background(), busyHeartbeatTimeout)
+			if err := reporter.ReportBusy(ctx, entry.key, name, true); err != nil {
+				m.logger.Debug("浏览器操作心跳失败", "browser", name, "err", err)
+			}
+			cancel()
+			reported[name] = entry.key
+		}
+		for name, key := range reported {
+			if _, ok := active[name]; ok {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), busyHeartbeatTimeout)
+			if err := reporter.ReportBusy(ctx, key, name, false); err != nil {
+				m.logger.Debug("清除浏览器操作心跳失败", "browser", name, "err", err)
+			}
+			cancel()
+			delete(reported, name)
+		}
+	}
+	ticker := time.NewTicker(busyHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopBusy:
+			return
+		case <-m.busyKick:
+			flush()
+		case <-ticker.C:
+			flush()
+		}
+	}
 }
 
 // PageInfo 是 browser_tabs(list) 的展示结构。
@@ -171,6 +287,10 @@ func New(cfg Config, deps Deps) (*Manager, error) {
 		sessionSlots: make(map[string]int),
 		stopReaper:   make(chan struct{}),
 		reaperDone:   make(chan struct{}),
+		busy:         make(map[string]busyEntry),
+		busyKick:     make(chan struct{}, 1),
+		stopBusy:     make(chan struct{}),
+		busyDone:     make(chan struct{}),
 	}
 	if deps.Clock != nil {
 		m.now = deps.Clock
@@ -193,6 +313,7 @@ func New(cfg Config, deps Deps) (*Manager, error) {
 	} else {
 		close(m.reaperDone)
 	}
+	go m.runBusyHeartbeat()
 	return m, nil
 }
 
@@ -672,6 +793,7 @@ func (m *Manager) lockPage(ur *userRuntime, ps *pageState, session string) (*Pag
 		m.release(ur)
 		return nil, ErrPageClosed
 	}
+	m.markBusy(ur.slot, session)
 	return &PageHandle{ID: ps.page.ID(), Label: ps.label, Slot: ps.slot, m: m, ur: ur, ps: ps, session: session}, nil
 }
 
@@ -820,6 +942,7 @@ func (m *Manager) NewPageIn(ctx context.Context, scope agent.RequestScope, rawUR
 	m.mu.Unlock()
 
 	ps.mu.Lock()
+	m.markBusy(slot, session)
 	return &PageHandle{ID: pg.ID(), Label: label, Slot: slot, m: m, ur: ur, ps: ps, session: session}, nil
 }
 
@@ -934,6 +1057,7 @@ func (m *Manager) ClosePage(ctx context.Context, scope agent.RequestScope, ref s
 	m.mu.Unlock()
 
 	h.ps.mu.Unlock()
+	m.clearBusy(h.ur.slot)
 	m.release(h.ur)
 	info.Closed = true
 	return info, nil
@@ -1031,9 +1155,11 @@ func (m *Manager) Close() error {
 	runtimes := m.runtimes
 	m.runtimes = make(map[string]*userRuntime)
 	close(m.stopReaper)
+	close(m.stopBusy)
 	m.mu.Unlock()
 
 	<-m.reaperDone
+	<-m.busyDone
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

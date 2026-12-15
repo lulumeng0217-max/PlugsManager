@@ -26,7 +26,13 @@ var (
 	_ browser.Host          = sdkHost{}
 	_ browser.HostFactory   = sdkHost{}
 	_ browser.SessionBinder = sdkHost{}
+	_ browser.BusyReporter  = sdkHost{}
 )
+
+// ReportBusy 把「某台浏览器正在被自动化操作」的心跳发给壳。
+func (s sdkHost) ReportBusy(ctx context.Context, key, browserName string, busy bool) error {
+	return s.h.BrowserHeartbeat(ctx, key, browserName, busy)
+}
 
 // BindSession 向壳要会话 key 绑定的浏览器。壳是唯一的分配者，宿主的 dock_open 与这里的
 // browser_* 问同一个 key 得到同一台，所以两边开的标签在同一个浏览器里。

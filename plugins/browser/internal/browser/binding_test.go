@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"gitee.com/meng-cl/goagent/agent"
 	"github.com/lulumeng0217-max/PlugsManager/plugins/browser/internal/browser"
@@ -19,6 +20,25 @@ type bindHost struct {
 	released []string
 	fail     error
 	opened   []string // 每次 ForBrowser 绑定的浏览器名
+	// ReportBusy 的记录：key|browser|busy，用 channel 通知测试。
+	busyReports []string
+	busyCh      chan string
+}
+
+// ReportBusy 实现 browser.BusyReporter：壳忙闲心跳。
+func (h *bindHost) ReportBusy(_ context.Context, key, browserName string, busy bool) error {
+	line := key + "|" + browserName + "|" + map[bool]string{true: "true", false: "false"}[busy]
+	h.mu.Lock()
+	h.busyReports = append(h.busyReports, line)
+	ch := h.busyCh
+	h.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- line:
+		default:
+		}
+	}
+	return nil
 }
 
 func newBindHost() *bindHost { return &bindHost{assigned: map[string]string{}} }
@@ -64,6 +84,7 @@ func (h *bindHost) lastOpened() string {
 var (
 	_ browser.HostFactory   = (*bindHost)(nil)
 	_ browser.SessionBinder = (*bindHost)(nil)
+	_ browser.BusyReporter  = (*bindHost)(nil)
 )
 
 func newBoundManager(t *testing.T, h browser.Host) (*browser.Manager, *fake.Driver) {
@@ -182,4 +203,35 @@ func TestSlotOfBrowser(t *testing.T) {
 	if browser.BrowserForSlot(1) != "main" || browser.BrowserForSlot(3) != "slot-3" {
 		t.Fatal("BrowserForSlot mapping is off")
 	}
+}
+
+// 拿到页面句柄 = 正在操作（立刻报 busy），Release = 空闲（立刻报 false）。
+func TestBusyHeartbeatReportsHandleLifetime(t *testing.T) {
+	h := newBindHost()
+	h.busyCh = make(chan string, 32)
+	mgr, _ := newBoundManager(t, h)
+	ctx := context.Background()
+	ws := t.TempDir()
+
+	hnd, err := mgr.NewPageIn(ctx, scopeFor("sess-a", ws), "", "busy-probe", 0)
+	if err != nil {
+		t.Fatalf("NewPageIn: %v", err)
+	}
+	wait := func(want string) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case got := <-h.busyCh:
+				if got == want {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timeout waiting for busy report %q", want)
+			}
+		}
+	}
+	wait("sess-a|main|true")
+	hnd.Release()
+	wait("sess-a|main|false")
 }
