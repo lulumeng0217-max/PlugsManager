@@ -3,6 +3,7 @@ package browser_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -202,6 +203,119 @@ func TestSlotOfBrowser(t *testing.T) {
 	}
 	if browser.BrowserForSlot(1) != "main" || browser.BrowserForSlot(3) != "slot-3" {
 		t.Fatal("BrowserForSlot mapping is off")
+	}
+}
+
+func assertLastLaunchSlot(t *testing.T, d *fake.Driver, want string) {
+	t.Helper()
+	cfgs := d.LaunchConfigs()
+	if len(cfgs) == 0 {
+		t.Fatal("no launch recorded")
+	}
+	got := filepath.Base(cfgs[len(cfgs)-1].UserDataDir)
+	if got != want {
+		t.Fatalf("last launch slot = %s, want %s (all %d launches)", got, want, len(cfgs))
+	}
+}
+
+// setupTwoSessions 让 sess-a 落在 main、sess-b 落在 slot-2，各开一个标签。
+func setupTwoSessions(t *testing.T) (*browser.Manager, *fake.Driver, string, string, string, context.Context, agent.RequestScope) {
+	t.Helper()
+	h := newBindHost()
+	mgr, d := newBoundManager(t, h)
+	ctx := context.Background()
+	ws := t.TempDir()
+	scopeB := scopeFor("sess-b", ws)
+	hA, err := mgr.NewPageIn(ctx, scopeFor("sess-a", ws), "https://a.example/", "", 0)
+	if err != nil {
+		t.Fatalf("sess-a NewPageIn: %v", err)
+	}
+	pageA := hA.ID
+	hA.Release()
+	hB, err := mgr.NewPageIn(ctx, scopeB, "https://b.example/", "", 0)
+	if err != nil {
+		t.Fatalf("sess-b NewPageIn: %v", err)
+	}
+	pageB := hB.ID
+	hB.Release()
+	cfgs := d.LaunchConfigs()
+	if len(cfgs) != 2 || filepath.Base(cfgs[0].UserDataDir) != "1" || filepath.Base(cfgs[1].UserDataDir) != "2" {
+		t.Fatalf("setup launches = %+v", cfgs)
+	}
+	return mgr, d, ws, pageA, pageB, ctx, scopeB
+}
+
+// 连接断过之后按 page_id 重连：slot-2 的会话必须回到自己的 slot-2，
+// 不能因为运行时表清空了就一律去接管 main（那会跟 main 的会话抢同一台浏览器）。
+func TestReconnectByPageIDKeepsBoundSlot(t *testing.T) {
+	mgr, d, _, _, pageB, ctx, scopeB := setupTwoSessions(t)
+	d.Kill()
+	for i := 0; i < 2; i++ {
+		h, err := mgr.AcquirePage(ctx, scopeB, pageB)
+		if err == nil {
+			h.Release()
+			t.Fatalf("call %d: fake relaunch has no old page, want ErrPageNotFound", i+1)
+		}
+		if !errors.Is(err, browser.ErrPageNotFound) {
+			t.Fatalf("call %d: AcquirePage err = %v, want ErrPageNotFound", i+1, err)
+		}
+	}
+	assertLastLaunchSlot(t, d, "2")
+	// 绑定槽位必须仍是 slot-2（不能把 sess-b 的会话槽位记成 main）
+	if h, err := mgr.AcquirePageIn(ctx, scopeB, "", 0); err == nil {
+		slot := h.Slot
+		h.Release()
+		if slot != 2 {
+			t.Fatalf("sess-b slot = %d, want 2", slot)
+		}
+	} else {
+		t.Fatalf("sess-b AcquirePageIn: %v", err)
+	}
+	assertLastLaunchSlot(t, d, "2")
+}
+
+// slot-2 的连接单独断掉、main 的运行时还活着时，sess-b 的 page_id 查找也要按绑定台重连；
+// 同时不能碰 main 的运行时（sess-a 的页面照常可用，不新增 main 的 Launch）。
+func TestPageLookupReattachesOwnSlotWhenOtherSessionAlive(t *testing.T) {
+	mgr, d, ws, pageA, pageB, ctx, scopeB := setupTwoSessions(t)
+	d.KillAt(1) // 只断 slot-2
+	if h, err := mgr.AcquirePage(ctx, scopeB, pageB); err == nil {
+		h.Release()
+		t.Fatalf("old slot-2 page should be gone after fake kill")
+	} else if !errors.Is(err, browser.ErrPageNotFound) {
+		t.Fatalf("AcquirePage after slot-2 kill: %v", err)
+	}
+	if got := len(d.LaunchConfigs()); got != 3 {
+		t.Fatalf("launches = %d, want 3 (sess-b must reattach slot-2 once)", got)
+	}
+	assertLastLaunchSlot(t, d, "2")
+
+	hA, err := mgr.AcquirePage(ctx, scopeFor("sess-a", ws), pageA)
+	if err != nil {
+		t.Fatalf("sess-a main page should stay usable: %v", err)
+	}
+	hA.Release()
+	if got := len(d.LaunchConfigs()); got != 3 {
+		t.Fatalf("launches = %d after sess-a lookup, want 3 (main untouched)", got)
+	}
+}
+
+// list 在绑定台失联时按绑定槽位重新拉起，不能一律拉起 slot 1。
+func TestListReattachesBoundSlot(t *testing.T) {
+	mgr, d, _, _, _, ctx, scopeB := setupTwoSessions(t)
+	d.Kill()
+	infos, err := mgr.List(ctx, scopeB)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	assertLastLaunchSlot(t, d, "2")
+	for _, info := range infos {
+		if info.Slot != 2 {
+			t.Fatalf("sess-b list returned slot %d page, want slot 2: %+v", info.Slot, info)
+		}
+	}
+	if len(infos) == 0 {
+		t.Fatal("List after reattach should see the fresh slot-2 page")
 	}
 }
 

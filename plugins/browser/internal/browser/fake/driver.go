@@ -119,6 +119,20 @@ func (d *Driver) Kill() {
 	}
 }
 
+// KillAt 只模拟关掉第 index 次 Launch 的运行时（0 起），其他槽位的浏览器不受影响。
+// 用来验证一个会话的连接断掉时不会牵连别的会话的运行时。
+func (d *Driver) KillAt(index int) {
+	d.mu.Lock()
+	var rt *runtime
+	if index >= 0 && index < len(d.runtimes) {
+		rt = d.runtimes[index]
+	}
+	d.mu.Unlock()
+	if rt != nil {
+		rt.crash()
+	}
+}
+
 // Launches 返回累计 Launch 次数，用来断言确实重新拉起过浏览器。
 func (d *Driver) Launches() int {
 	d.mu.Lock()

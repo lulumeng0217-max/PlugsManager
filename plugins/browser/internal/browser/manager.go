@@ -797,28 +797,18 @@ func (m *Manager) lockPage(ur *userRuntime, ps *pageState, session string) (*Pag
 	return &PageHandle{ID: ps.page.ID(), Label: ps.label, Slot: ps.slot, m: m, ur: ur, ps: ps, session: session}, nil
 }
 
-// findPage 在工作区的所有槽位里按 page_id / label 找本会话可见的页面，并顺带探活。
+// findPage 在本会话自己的浏览器里按 page_id / label 找页面，并顺带探活。
+// 自己的浏览器 = 绑定台 + 已经有本会话标签的槽位；别的会话的浏览器不查，
+// 否则会把对方的 CDP 客户端卷进来同步，连接一抖就互相把运行时丢掉。
+// 运行时不在表里（插件刚重启 / 连接断过）时先按绑定槽位接管宿主里还在的标签，
+// 不能一律去接管 slot 1（否则 slot-2 的会话会抢走 main）。
 func (m *Manager) findPage(ctx context.Context, scope agent.RequestScope, ref string) (*userRuntime, *pageState, error) {
 	session := sessionKey(scope)
-	urs := m.sessionRuntimes(scope)
-	if len(urs) == 0 {
-		// 插件刚重启 / 运行时被回收：标签可能还在宿主（Dock）里，先接管槽位 1 再按 page_id 找，
-		// 否则模型拿着上一轮的 page_id 只会得到 not found，被迫新开标签。和 List 的做法一致。
-		ur, err := m.runtimeWithPages(ctx, scope, 1)
-		if err != nil {
-			return nil, nil, err
-		}
-		m.release(ur)
-		urs = m.sessionRuntimes(scope)
+	urs, err := m.syncSessionRuntimes(ctx, scope)
+	if err != nil {
+		return nil, nil, err
 	}
 	for _, ur := range urs {
-		if err := m.syncPages(ctx, ur); err != nil {
-			if errors.Is(err, ErrRuntimeGone) {
-				m.dropRuntime(ur)
-				continue
-			}
-			return nil, nil, err
-		}
 		m.mu.Lock()
 		ps := m.resolvePage(ur, ref, session)
 		if ps != nil {
@@ -834,18 +824,85 @@ func (m *Manager) findPage(ctx context.Context, scope agent.RequestScope, ref st
 	return nil, nil, ErrPageNotFound
 }
 
-// sessionRuntimes 返回会话所在工作区所有槽位的运行时快照（同工作区的会话共用）。
-func (m *Manager) sessionRuntimes(scope agent.RequestScope) []*userRuntime {
+// sessionCandidates 返回本会话可以查看/同步的运行时：绑定（或最近用）的槽位，
+// 以及已经含有本会话标签的槽位。同工作区其他会话独占的浏览器不碰。
+func (m *Manager) sessionCandidates(scope agent.RequestScope, preferred int) []*userRuntime {
 	workspace := m.workspaceKey(scope)
+	session := sessionKey(scope)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]*userRuntime, 0, len(m.runtimes))
 	for _, ur := range m.runtimes {
-		if ur.workspace == workspace {
+		if ur.workspace != workspace {
+			continue
+		}
+		if ur.slot == preferred {
 			out = append(out, ur)
+			continue
+		}
+		for _, ps := range ur.pages {
+			if !ps.closed && ps.sessionID == session {
+				out = append(out, ur)
+				break
+			}
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].slot < out[j].slot })
 	return out
+}
+
+func hasSlotRuntime(urs []*userRuntime, slot int) bool {
+	for _, ur := range urs {
+		if ur.slot == slot {
+			return true
+		}
+	}
+	return false
+}
+
+// syncSessionRuntimes 确保本会话绑定台的运行时存在并同步页表，返回可用的运行时。
+// 绑定台还没接管（或探活发现失联）时按绑定槽位重新接管一次；含本会话旧标签的
+// 其他槽位失联只丢弃，不主动抢别台的浏览器。
+func (m *Manager) syncSessionRuntimes(ctx context.Context, scope agent.RequestScope) ([]*userRuntime, error) {
+	preferred := m.resolveSlot(ctx, scope, 0)
+	reattached := false
+	for {
+		urs := m.sessionCandidates(scope, preferred)
+		if !hasSlotRuntime(urs, preferred) && !reattached {
+			ur, err := m.runtimeWithPages(ctx, scope, preferred)
+			if err != nil {
+				return nil, err
+			}
+			m.release(ur)
+			reattached = true
+			continue
+		}
+		alive := make([]*userRuntime, 0, len(urs))
+		droppedPreferred := false
+		for _, ur := range urs {
+			if err := m.syncPages(ctx, ur); err != nil {
+				if errors.Is(err, ErrRuntimeGone) {
+					m.dropRuntime(ur)
+					if ur.slot == preferred {
+						droppedPreferred = true
+					}
+					continue
+				}
+				return nil, err
+			}
+			alive = append(alive, ur)
+		}
+		if droppedPreferred && !reattached {
+			ur, err := m.runtimeWithPages(ctx, scope, preferred)
+			if err != nil {
+				return nil, err
+			}
+			m.release(ur)
+			reattached = true
+			continue
+		}
+		return alive, nil
+	}
 }
 
 // resolveSlot：显式槽位优先；Dock 模式下没指定就向壳要本会话绑定的那台浏览器（并发的会话
@@ -965,36 +1022,14 @@ func (m *Manager) SetActive(ctx context.Context, scope agent.RequestScope, ref s
 	return m.pageInfo(ctx, h.ps, true), nil
 }
 
-// List 返回会话所有槽位的页面；会先从驱动同步一遍，用户手动开的标签也能看到。
+// List 返回会话自己的浏览器（绑定台 + 含本会话标签的槽位）里的页面；
+// 会先从驱动同步一遍，用户手动开的标签也能看到。绑定台失联时按绑定槽位重新接管，
+// 不落到别台的运行时上。
 func (m *Manager) List(ctx context.Context, scope agent.RequestScope) ([]PageInfo, error) {
-	urs := m.sessionRuntimes(scope)
-	if len(urs) == 0 {
-		ur, err := m.runtimeWithPages(ctx, scope, 1)
-		if err != nil {
-			return nil, err
-		}
-		m.release(ur)
-		urs = m.sessionRuntimes(scope)
-	}
-	sort.Slice(urs, func(i, j int) bool { return urs[i].slot < urs[j].slot })
-
-	for _, ur := range urs {
-		if err := m.syncPages(ctx, ur); err != nil {
-			if errors.Is(err, ErrRuntimeGone) {
-				m.dropRuntime(ur)
-				continue
-			}
-			return nil, err
-		}
-	}
-	// 所有槽位都失联（用户全关了窗口）时重新拉起默认槽位，避免 list 静默返回空。
-	if len(m.sessionRuntimes(scope)) == 0 {
-		ur, err := m.runtimeWithPages(ctx, scope, 1)
-		if err != nil {
-			return nil, err
-		}
-		m.release(ur)
-		urs = m.sessionRuntimes(scope)
+	session := sessionKey(scope)
+	urs, err := m.syncSessionRuntimes(ctx, scope)
+	if err != nil {
+		return nil, err
 	}
 
 	m.mu.Lock()
@@ -1002,7 +1037,6 @@ func (m *Manager) List(ctx context.Context, scope agent.RequestScope) ([]PageInf
 		ps     *pageState
 		active bool
 	}
-	session := sessionKey(scope)
 	entries := make([]entry, 0, 8)
 	for _, ur := range urs {
 		if cur, ok := m.runtimes[ur.key]; !ok || cur != ur {
