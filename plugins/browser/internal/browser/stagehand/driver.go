@@ -214,6 +214,7 @@ func (d *Driver) launchAttached(ctx context.Context, cfg browser.LaunchConfig, s
 		includeIframes:  cfg.IncludeIframes,
 		attach:          true,
 		host:            cfg.Host,
+		anchorTab:       anchorTab,
 		targetToTab:     make(map[string]string),
 		pinnedTabs:      make(map[string]bool),
 	}, nil
@@ -377,6 +378,9 @@ type runtime struct {
 	// attach 表示接管的是桌面壳 Dock；页面来自壳，Close 不能关浏览器。
 	attach bool
 	host   browser.Host
+	// anchorTab 是接管时自己为锚点开的 about:blank 标签（浏览器里本来就有页面时为空）；
+	// 运行时关闭时收掉，免得每个会话都留一个空白标签。
+	anchorTab *browser.HostTab
 
 	mu          sync.Mutex
 	activeID    string
@@ -736,6 +740,12 @@ func (r *runtime) Close(ctx context.Context) error {
 		r.mu.Unlock()
 		for _, tabID := range pinned {
 			r.pinTab(ctx, tabID, false)
+		}
+		if r.anchorTab != nil && r.host != nil {
+			if err := r.host.CloseTab(context.WithoutCancel(ctx), r.anchorTab.ID); err != nil && r.logger != nil {
+				r.logger.Warn("收锚点标签失败", "tab", r.anchorTab.ID, "err", err)
+			}
+			r.anchorTab = nil
 		}
 		// 只断开 SDK 客户端。Browser.Close 会发 Browser.close，直接退出整个 Electron，
 		// 标签的生命周期归壳，绝不能在插件里关浏览器。
